@@ -98,9 +98,8 @@ impl Runner {
             cc_cmd.push_str(&format!(" --mcp-config {mcp_path}"));
         }
 
-        // Send command via set-buffer + paste-buffer (safe escaping)
-        tmux(&["set-buffer", &cc_cmd])?;
-        tmux(&["paste-buffer", "-t", &pane_id, "-d"])?;
+        // Send command via set-buffer + paste-buffer in single tmux invocation (atomic, no race)
+        tmux(&["set-buffer", &cc_cmd, ";", "paste-buffer", "-t", &pane_id, "-d"])?;
         tmux(&["send-keys", "-t", &pane_id, "Enter"])?;
 
         info!(cmd = %cc_cmd, "CC launch command sent");
@@ -113,8 +112,7 @@ impl Runner {
     }
 
     pub fn send_prompt(&self, text: &str) -> Result<(), EngineError> {
-        tmux(&["set-buffer", text])?;
-        tmux(&["paste-buffer", "-t", &self.pane_id, "-d"])?;
+        tmux(&["set-buffer", text, ";", "paste-buffer", "-t", &self.pane_id, "-d"])?;
         tmux(&["send-keys", "-t", &self.pane_id, "Enter"])?;
         debug!(pane = %self.pane_id, "prompt sent");
         Ok(())
@@ -164,59 +162,50 @@ impl Runner {
     }
 }
 
+/// CC JSONL envelope types — matches `~/.claude/projects/<key>/<session>.jsonl` format.
+///
+/// Each line is a JSON object with a top-level `type` field:
+/// - `"assistant"` / `"user"` — message with nested `message.content` array
+/// - `"system"` — system events (turn_duration, stop_hook_summary, etc.)
+/// - `"progress"` / `"file-history-snapshot"` — ignored
 #[derive(Debug, Clone)]
 pub(crate) enum CcMessage {
-    Text { text: String, role: String },
-    ToolUse { name: String, input: Value },
-    ToolResult { tool_use_id: String, content: String },
-    TurnComplete,
+    /// Assistant or user message entry (raw payload for downstream processing)
+    Entry { entry_type: String, message: Value },
+    /// Turn completed (system entry with turn_duration or stop_hook_summary)
+    TurnComplete { duration_ms: u64 },
+    /// Session ID discovered
     SessionId(String),
 }
 
 pub(crate) fn parse_jsonl_line(line: &str) -> Option<CcMessage> {
     let v: Value = serde_json::from_str(line).ok()?;
 
-    // Check for sessionId field (session discovery)
+    // Session ID discovery (present on most entries)
     if let Some(sid) = v.get("sessionId").and_then(|s| s.as_str()) {
         return Some(CcMessage::SessionId(sid.to_string()));
     }
 
-    let msg_type = v.get("type")?.as_str()?;
-    match msg_type {
-        "text" => {
-            let text = v.get("text")?.as_str()?.to_string();
-            let role = v
-                .get("role")
-                .and_then(|r| r.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            Some(CcMessage::Text { text, role })
-        }
-        "tool_use" => {
-            let name = v.get("name")?.as_str()?.to_string();
-            let input = v.get("input").cloned().unwrap_or(Value::Null);
-            Some(CcMessage::ToolUse { name, input })
-        }
-        "tool_result" => {
-            let id = v.get("tool_use_id")?.as_str()?.to_string();
-            let content = v
-                .get("content")
-                .and_then(|c| c.as_str())
-                .unwrap_or("")
-                .to_string();
-            Some(CcMessage::ToolResult {
-                tool_use_id: id,
-                content,
+    let entry_type = v.get("type")?.as_str()?;
+    match entry_type {
+        "assistant" | "user" => {
+            let message = v.get("message").cloned().unwrap_or(Value::Null);
+            Some(CcMessage::Entry {
+                entry_type: entry_type.to_string(),
+                message,
             })
         }
         "system" => {
             let subtype = v.get("subtype").and_then(|s| s.as_str())?;
             match subtype {
-                "turn_duration" | "stop_hook_summary" => Some(CcMessage::TurnComplete),
+                "turn_duration" | "stop_hook_summary" => {
+                    let duration_ms = v.get("durationMs").and_then(|d| d.as_u64()).unwrap_or(0);
+                    Some(CcMessage::TurnComplete { duration_ms })
+                }
                 _ => None,
             }
         }
-        _ => None,
+        _ => None, // progress, file-history-snapshot, etc.
     }
 }
 
@@ -285,43 +274,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_jsonl_text_message() {
-        let line = r#"{"type":"text","text":"hello","role":"assistant","timestamp":"2025-03-18T10:30:45Z"}"#;
+    fn test_parse_assistant_entry() {
+        let line = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello"}]},"sessionId":"abc-123","timestamp":"2025-03-18T10:30:45Z"}"#;
+        let msg = parse_jsonl_line(line).unwrap();
+        // First match should be SessionId (sessionId field present)
+        match msg {
+            CcMessage::SessionId(id) => assert_eq!(id, "abc-123"),
+            _ => panic!("expected SessionId"),
+        }
+    }
+
+    #[test]
+    fn test_parse_assistant_entry_without_session_id() {
+        let line = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello"}]},"timestamp":"2025-03-18T10:30:45Z"}"#;
         let msg = parse_jsonl_line(line).unwrap();
         match msg {
-            CcMessage::Text { text, role } => {
-                assert_eq!(text, "hello");
-                assert_eq!(role, "assistant");
+            CcMessage::Entry { entry_type, message } => {
+                assert_eq!(entry_type, "assistant");
+                assert!(message.get("content").is_some());
             }
-            _ => panic!("expected Text"),
+            _ => panic!("expected Entry"),
         }
     }
 
     #[test]
-    fn test_parse_jsonl_tool_use() {
-        let line = r#"{"type":"tool_use","name":"Read","input":{"file_path":"/tmp/x"}}"#;
+    fn test_parse_user_entry() {
+        let line = r#"{"type":"user","message":{"role":"user","content":"fix the bug"},"timestamp":"2025-03-18T10:30:00Z"}"#;
         let msg = parse_jsonl_line(line).unwrap();
         match msg {
-            CcMessage::ToolUse { name, .. } => assert_eq!(name, "Read"),
-            _ => panic!("expected ToolUse"),
+            CcMessage::Entry { entry_type, .. } => assert_eq!(entry_type, "user"),
+            _ => panic!("expected Entry"),
         }
     }
 
     #[test]
-    fn test_parse_jsonl_turn_complete() {
+    fn test_parse_turn_complete_with_duration() {
+        let line = r#"{"type":"system","subtype":"turn_duration","durationMs":1500,"timestamp":"2025-03-18T10:31:00Z"}"#;
+        let msg = parse_jsonl_line(line).unwrap();
+        match msg {
+            CcMessage::TurnComplete { duration_ms } => assert_eq!(duration_ms, 1500),
+            _ => panic!("expected TurnComplete"),
+        }
+    }
+
+    #[test]
+    fn test_parse_stop_hook_summary() {
         let line = r#"{"type":"system","subtype":"stop_hook_summary","timestamp":"2025-03-18T10:31:00Z"}"#;
         let msg = parse_jsonl_line(line).unwrap();
-        assert!(matches!(msg, CcMessage::TurnComplete));
+        assert!(matches!(msg, CcMessage::TurnComplete { duration_ms: 0 }));
     }
 
     #[test]
-    fn test_parse_jsonl_unknown_skipped() {
-        let line = r#"{"type":"unknown_type","data":"stuff"}"#;
+    fn test_parse_progress_skipped() {
+        let line = r#"{"type":"progress","data":"stuff"}"#;
         assert!(parse_jsonl_line(line).is_none());
     }
 
     #[test]
-    fn test_parse_jsonl_invalid_json() {
+    fn test_parse_invalid_json() {
         assert!(parse_jsonl_line("not json at all").is_none());
     }
 }
