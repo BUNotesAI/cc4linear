@@ -1,0 +1,319 @@
+use std::sync::Arc;
+
+use reqwest::Client;
+use serde_json::Value;
+use tokio::sync::RwLock;
+use tracing::{debug, info, warn};
+
+use crate::EngineError;
+
+const LINEAR_API_URL: &str = "https://api.linear.app/graphql";
+const LINEAR_OAUTH_URL: &str = "https://api.linear.app/oauth/token";
+
+pub(crate) struct OAuthToken {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+}
+
+pub(crate) struct LinearClient {
+    client: Client,
+    token: Arc<RwLock<OAuthToken>>,
+    client_id: String,
+    client_secret: String,
+}
+
+impl LinearClient {
+    pub fn new(token: OAuthToken) -> Self {
+        let client_id =
+            std::env::var("LINEAR_CLIENT_ID").unwrap_or_default();
+        let client_secret =
+            std::env::var("LINEAR_CLIENT_SECRET").unwrap_or_default();
+
+        Self {
+            client: Client::new(),
+            token: Arc::new(RwLock::new(token)),
+            client_id,
+            client_secret,
+        }
+    }
+
+    pub async fn graphql(&self, query: &str) -> Result<Value, EngineError> {
+        let response = self.execute_graphql(query).await?;
+        let status = response.status();
+
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            info!("received 401 from Linear API, attempting token refresh");
+            self.refresh_token().await?;
+            let retry_response = self.execute_graphql(query).await?;
+            let retry_status = retry_response.status();
+            if !retry_status.is_success() {
+                return Err(EngineError::Linear(format!(
+                    "Linear API returned {retry_status} after token refresh"
+                )));
+            }
+            return retry_response
+                .json::<Value>()
+                .await
+                .map_err(EngineError::Http);
+        }
+
+        if !status.is_success() {
+            return Err(EngineError::Linear(format!(
+                "Linear API returned {status}"
+            )));
+        }
+
+        response.json::<Value>().await.map_err(EngineError::Http)
+    }
+
+    async fn execute_graphql(
+        &self,
+        query: &str,
+    ) -> Result<reqwest::Response, EngineError> {
+        let token = self.token.read().await;
+        let body = serde_json::json!({ "query": query });
+
+        self.client
+            .post(LINEAR_API_URL)
+            .header("Authorization", format!("Bearer {}", token.access_token))
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(EngineError::Http)
+    }
+
+    pub async fn refresh_token(&self) -> Result<(), EngineError> {
+        let refresh_token = {
+            let token = self.token.read().await;
+            token.refresh_token.clone().ok_or_else(|| {
+                EngineError::Linear("no refresh token available".into())
+            })?
+        };
+
+        debug!("refreshing Linear OAuth token");
+
+        let response = self
+            .client
+            .post(LINEAR_OAUTH_URL)
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", &self.client_id),
+                ("client_secret", &self.client_secret),
+                ("refresh_token", &refresh_token),
+            ])
+            .send()
+            .await
+            .map_err(EngineError::Http)?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(EngineError::Linear(format!(
+                "token refresh failed: {status} — {body}"
+            )));
+        }
+
+        let data: Value = response.json().await.map_err(EngineError::Http)?;
+
+        let new_access = data["access_token"]
+            .as_str()
+            .ok_or_else(|| {
+                EngineError::Linear("missing access_token in refresh response".into())
+            })?
+            .to_string();
+
+        let new_refresh = data["refresh_token"].as_str().map(String::from);
+
+        let mut token = self.token.write().await;
+        token.access_token = new_access;
+        if let Some(rt) = new_refresh {
+            token.refresh_token = Some(rt);
+        }
+
+        info!("Linear OAuth token refreshed");
+        Ok(())
+    }
+
+    pub async fn get_issue(&self, id: &str) -> Result<Value, EngineError> {
+        let query = issue_query(id);
+        let response = self.graphql(&query).await?;
+
+        if let Some(errors) = response.get("errors") {
+            warn!(errors = %errors, "Linear GraphQL errors in get_issue");
+            return Err(EngineError::Linear(format!(
+                "GraphQL errors: {errors}"
+            )));
+        }
+
+        Ok(response["data"]["issue"].clone())
+    }
+
+    pub async fn post_activity(
+        &self,
+        session_id: &str,
+        body: &str,
+        signal: &str,
+    ) -> Result<(), EngineError> {
+        let mutation = create_activity_mutation(session_id, body, signal);
+        let response = self.graphql(&mutation).await?;
+
+        if let Some(errors) = response.get("errors") {
+            warn!(errors = %errors, "Linear GraphQL errors in post_activity");
+            return Err(EngineError::Linear(format!(
+                "GraphQL errors: {errors}"
+            )));
+        }
+
+        debug!(session_id, signal, "posted agent activity to Linear");
+        Ok(())
+    }
+
+    pub async fn update_issue_state(
+        &self,
+        issue_id: &str,
+        state_id: &str,
+    ) -> Result<(), EngineError> {
+        let mutation = format!(
+            r#"mutation {{ issueUpdate(id: "{issue_id}", input: {{ stateId: "{state_id}" }}) {{ success }} }}"#
+        );
+        let response = self.graphql(&mutation).await?;
+
+        if let Some(errors) = response.get("errors") {
+            warn!(errors = %errors, "Linear GraphQL errors in update_issue_state");
+            return Err(EngineError::Linear(format!(
+                "GraphQL errors: {errors}"
+            )));
+        }
+
+        debug!(issue_id, state_id, "updated issue state");
+        Ok(())
+    }
+}
+
+fn issue_query(id: &str) -> String {
+    format!(
+        r#"query {{
+  issue(id: "{id}") {{
+    id
+    identifier
+    title
+    description
+    url
+    branchName
+    project {{ key name }}
+    team {{ key name }}
+    state {{ id name type }}
+    labels {{ nodes {{ name }} }}
+    comments(first: 50) {{
+      nodes {{
+        id
+        body
+        createdAt
+        user {{ id name }}
+      }}
+    }}
+  }}
+}}"#
+    )
+}
+
+fn escape_graphql_string(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+}
+
+fn create_activity_mutation(
+    session_id: &str,
+    body: &str,
+    signal: &str,
+) -> String {
+    let escaped_body = escape_graphql_string(body);
+    format!(
+        r#"mutation {{
+  agentActivityCreate(input: {{
+    agentSessionId: "{session_id}"
+    content: {{ type: "comment", body: "{escaped_body}" }}
+    signal: "{signal}"
+  }}) {{
+    success
+  }}
+}}"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_issue_query_structure() {
+        let query = issue_query("issue-123");
+        assert_eq!(
+            query,
+            r#"query {
+  issue(id: "issue-123") {
+    id
+    identifier
+    title
+    description
+    url
+    branchName
+    project { key name }
+    team { key name }
+    state { id name type }
+    labels { nodes { name } }
+    comments(first: 50) {
+      nodes {
+        id
+        body
+        createdAt
+        user { id name }
+      }
+    }
+  }
+}"#
+        );
+    }
+
+    #[test]
+    fn test_create_activity_mutation_structure() {
+        let mutation =
+            create_activity_mutation("sess-1", "Hello from agent", "continue");
+        assert_eq!(
+            mutation,
+            r#"mutation {
+  agentActivityCreate(input: {
+    agentSessionId: "sess-1"
+    content: { type: "comment", body: "Hello from agent" }
+    signal: "continue"
+  }) {
+    success
+  }
+}"#
+        );
+    }
+
+    #[test]
+    fn test_create_activity_mutation_escapes_special_chars() {
+        let mutation = create_activity_mutation(
+            "sess-2",
+            "line1\nline2\twith \"quotes\" and \\backslash",
+            "continue",
+        );
+        assert!(mutation.contains(r#"line1\nline2\twith \"quotes\" and \\backslash"#));
+        assert!(mutation.contains("sess-2"));
+    }
+
+    #[test]
+    fn test_escape_graphql_string() {
+        assert_eq!(escape_graphql_string(r#"say "hi""#), r#"say \"hi\""#);
+        assert_eq!(escape_graphql_string("a\nb"), r"a\nb");
+        assert_eq!(escape_graphql_string("a\\b"), r"a\\b");
+        assert_eq!(escape_graphql_string("a\tb"), r"a\tb");
+        assert_eq!(escape_graphql_string("a\r\nb"), r"a\r\nb");
+    }
+}
