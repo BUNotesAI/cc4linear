@@ -17,6 +17,46 @@ use crate::types::WebhookEvent;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Simple sliding-window rate limiter using atomic operations.
+struct RateLimiter {
+    count: std::sync::atomic::AtomicU64,
+    window_start: std::sync::atomic::AtomicU64,
+    max_requests: u64,
+    window_secs: u64,
+}
+
+impl RateLimiter {
+    fn new(max_requests: u64, window_secs: u64) -> Self {
+        Self {
+            count: std::sync::atomic::AtomicU64::new(0),
+            window_start: std::sync::atomic::AtomicU64::new(now_secs()),
+            max_requests,
+            window_secs,
+        }
+    }
+
+    fn allow(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = now_secs();
+        let start = self.window_start.load(Relaxed);
+        if now - start >= self.window_secs {
+            // New window — reset counter
+            self.window_start.store(now, Relaxed);
+            self.count.store(1, Relaxed);
+            return true;
+        }
+        let prev = self.count.fetch_add(1, Relaxed);
+        prev < self.max_requests
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 pub(crate) struct WebhookState {
     pub(crate) webhook_secret: String,
     pub(crate) event_tx: mpsc::Sender<WebhookEvent>,
@@ -40,9 +80,21 @@ pub(crate) fn webhook_router(
 ) -> Router {
     let shared = Arc::new(state);
 
+    // Rate limit: 60 requests per 60 seconds on webhook endpoint
+    let rate_limiter = Arc::new(RateLimiter::new(60, 60));
     let webhook_routes = Router::new()
         .route("/webhook", post(handle_webhook))
-        .with_state(shared);
+        .with_state(shared)
+        .layer(axum::middleware::from_fn(move |req, next: axum::middleware::Next| {
+            let rl = Arc::clone(&rate_limiter);
+            async move {
+                if !rl.allow() {
+                    warn!("webhook rate limit exceeded");
+                    return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
+                }
+                next.run(req).await.into_response()
+            }
+        }));
 
     // /mcp and /status are local-only — reject requests arriving via Cloudflare tunnel
     let local_routes = Router::new()
@@ -138,5 +190,28 @@ mod tests {
         let body = b"hello world";
 
         assert!(!verify_signature(body, "bad-signature", secret));
+    }
+
+    #[test]
+    fn test_rate_limiter_allows_within_limit() {
+        let rl = RateLimiter::new(3, 60);
+        assert!(rl.allow());
+        assert!(rl.allow());
+        assert!(rl.allow());
+        assert!(!rl.allow()); // 4th request exceeds limit of 3
+    }
+
+    #[test]
+    fn test_rate_limiter_resets_after_window() {
+        let rl = RateLimiter::new(2, 1); // 2 req per 1 second
+        assert!(rl.allow());
+        assert!(rl.allow());
+        assert!(!rl.allow());
+        // Simulate window expiry by manually setting window_start to the past
+        rl.window_start.store(
+            now_secs() - 2,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        assert!(rl.allow()); // new window, should be allowed
     }
 }
