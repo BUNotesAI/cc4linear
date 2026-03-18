@@ -621,10 +621,10 @@ impl Engine {
         let webhook_secret = std::env::var("LINEAR_WEBHOOK_SECRET")
             .map_err(|_| EngineError::Config("LINEAR_WEBHOOK_SECRET not set".into()))?;
 
-        let port: u16 = std::env::var("CYRUS_SERVER_PORT")
+        let port: u16 = std::env::var("CC4LINEAR_PORT")
             .unwrap_or_else(|_| "3456".to_string())
             .parse()
-            .map_err(|_| EngineError::Config("invalid CYRUS_SERVER_PORT".into()))?;
+            .map_err(|_| EngineError::Config("invalid CC4LINEAR_PORT".into()))?;
 
         // Start axum server
         let state = webhook::WebhookState { webhook_secret };
@@ -2378,7 +2378,7 @@ git commit -m "feat: post CC output as Linear agent activities"
 
 ---
 
-### Task 17: MCP Endpoint (cyrus-tools)
+### Task 17: MCP Endpoint (cc4linear-tools)
 
 **Files:**
 - Create: `crates/engine/src/mcp.rs`
@@ -2420,7 +2420,7 @@ Start engine with MCP config pointing to `http://localhost:3456/mcp`. Verify CC 
 
 ```bash
 git add crates/engine/src/mcp.rs
-git commit -m "feat: MCP JSON-RPC endpoint for cyrus-tools"
+git commit -m "feat: MCP JSON-RPC endpoint for cc4linear-tools"
 ```
 
 ---
@@ -2488,7 +2488,7 @@ git commit -m "fix: end-to-end integration fixes"
 - Prompt assembly with XML structure
 - Runner: tmux window management, CC launch, JSONL polling
 - Activity posting: CC output → Linear agent activities
-- MCP JSON-RPC endpoint for cyrus-tools
+- MCP JSON-RPC endpoint for cc4linear-tools
 - Persisted state (issue-repo map, active sessions)
 - Cloudflare tunnel integration
 - Tracing-based logging with CC4LINEAR_LOG_LEVEL control

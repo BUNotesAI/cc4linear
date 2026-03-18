@@ -252,11 +252,10 @@ impl SessionManager {
         debug!(prompt_len = prompt_text.len(), "prompt assembled");
 
         // 4. Build MCP config (Linear query tool pointing to our server)
-        let port = std::env::var("CYRUS_SERVER_PORT")
-            .unwrap_or_else(|_| "3456".into());
+        let port = config.port;
         let mcp_config = serde_json::json!({
             "mcpServers": {
-                "cyrus-tools": {
+                "cc4linear-tools": {
                     "type": "sse",
                     "url": format!("http://127.0.0.1:{port}/mcp")
                 }
@@ -561,6 +560,7 @@ mod tests {
             "linearWorkspaceId": "ws",
             "linearWorkspaceName": "ws",
             "linearToken": "tok",
+            "webhookSecret": "whsec_test",
             "repositories": [
                 {
                     "id": "keyed",
@@ -623,6 +623,7 @@ mod tests {
             "linearWorkspaceId": "ws",
             "linearWorkspaceName": "ws",
             "linearToken": "tok",
+            "webhookSecret": "whsec_test",
             "repositories": [
                 {
                     "id": "inactive-keyed",

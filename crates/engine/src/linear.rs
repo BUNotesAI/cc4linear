@@ -23,17 +23,12 @@ pub(crate) struct LinearClient {
 }
 
 impl LinearClient {
-    pub fn new(token: OAuthToken) -> Self {
-        let client_id =
-            std::env::var("LINEAR_CLIENT_ID").unwrap_or_default();
-        let client_secret =
-            std::env::var("LINEAR_CLIENT_SECRET").unwrap_or_default();
-
+    pub fn new(token: OAuthToken, client_id: String, client_secret: String) -> Self {
         if client_id.is_empty() {
-            warn!("LINEAR_CLIENT_ID not set — token refresh will fail");
+            warn!("linearClientId not set — token refresh will fail");
         }
         if client_secret.is_empty() {
-            warn!("LINEAR_CLIENT_SECRET not set — token refresh will fail");
+            warn!("linearClientSecret not set — token refresh will fail");
         }
         debug!(
             token_prefix = %&token.access_token[..token.access_token.len().min(15)],

@@ -42,14 +42,33 @@ pub(crate) fn webhook_router(
 
     let webhook_routes = Router::new()
         .route("/webhook", post(handle_webhook))
-        .route("/status", get(handle_status))
         .with_state(shared);
 
-    let mcp_routes = Router::new()
+    // /mcp and /status are local-only — reject requests arriving via Cloudflare tunnel
+    let local_routes = Router::new()
         .route("/mcp", post(crate::mcp::handle_mcp))
-        .with_state(linear);
+        .with_state(linear)
+        .layer(axum::middleware::from_fn(reject_tunnel_requests));
 
-    webhook_routes.merge(mcp_routes)
+    let status_routes = Router::new()
+        .route("/status", get(handle_status))
+        .layer(axum::middleware::from_fn(reject_tunnel_requests));
+
+    webhook_routes.merge(local_routes).merge(status_routes)
+}
+
+/// Middleware that rejects requests arriving through Cloudflare tunnel.
+/// Tunnel-proxied requests carry `Cf-Connecting-IP` header; local requests don't.
+async fn reject_tunnel_requests(
+    headers: HeaderMap,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> impl IntoResponse {
+    if headers.contains_key("cf-connecting-ip") {
+        debug!("rejected tunnel request to local-only endpoint");
+        return (StatusCode::FORBIDDEN, "local access only").into_response();
+    }
+    next.run(request).await.into_response()
 }
 
 async fn handle_webhook(

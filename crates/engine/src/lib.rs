@@ -39,16 +39,6 @@ pub struct Engine {
 
 impl Engine {
     pub async fn start(config_path: &Path) -> Result<Self, EngineError> {
-        // Load .env from the same directory as config file
-        if let Some(dir) = config_path.parent() {
-            let env_path = dir.join(".env");
-            if env_path.exists() {
-                if let Err(e) = dotenvy::from_path(&env_path) {
-                    tracing::warn!(path = %env_path.display(), error = %e, ".env load failed");
-                }
-            }
-        }
-
         let config = Config::load(config_path)?;
         info!(
             repo_count = config.repos().len(),
@@ -56,10 +46,14 @@ impl Engine {
         );
 
         // Build LinearClient from global token
-        let linear_client = Arc::new(LinearClient::new(OAuthToken {
-            access_token: config.linear_token.clone(),
-            refresh_token: config.linear_refresh_token.clone(),
-        }));
+        let linear_client = Arc::new(LinearClient::new(
+            OAuthToken {
+                access_token: config.linear_token.clone(),
+                refresh_token: config.linear_refresh_token.clone(),
+            },
+            config.linear_client_id.clone().unwrap_or_default(),
+            config.linear_client_secret.clone().unwrap_or_default(),
+        ));
 
         // Open persistent store
         let db_path = config_path
@@ -81,15 +75,9 @@ impl Engine {
         let (event_tx, event_rx) = mpsc::channel::<WebhookEvent>(64);
 
         // Webhook server setup
-        let webhook_secret = std::env::var("LINEAR_WEBHOOK_SECRET")
-            .map_err(|_| EngineError::Webhook("LINEAR_WEBHOOK_SECRET env var is required".into()))?;
-        let port: u16 = std::env::var("CYRUS_SERVER_PORT")
-            .unwrap_or_else(|_| "3456".into())
-            .parse()
-            .map_err(|e| EngineError::Webhook(format!("invalid CYRUS_SERVER_PORT: {e}")))?;
-
+        let port = config.port;
         let state = WebhookState {
-            webhook_secret,
+            webhook_secret: config.webhook_secret.clone(),
             event_tx,
         };
         let router = webhook::webhook_router(state, Arc::clone(&linear_client));
@@ -111,13 +99,46 @@ impl Engine {
         let event_loop_handle = tokio::spawn(event_loop(event_rx, sm, cfg));
 
         // Cloudflare tunnel (optional)
-        let tunnel_handle = if let Ok(token) = std::env::var("CLOUDFLARE_TOKEN") {
-            info!("starting cloudflared tunnel");
-            let child = tokio::process::Command::new("cloudflared")
-                .args(["tunnel", "--protocol", "http2", "run", "--token", &token, "cc4linear"])
+        let tunnel_handle = if let Some(ref token) = config.cloudflare_token {
+            let protocol = config.tunnel_protocol.as_str();
+            info!(protocol = %protocol, "starting cloudflared tunnel");
+            let mut child = tokio::process::Command::new("cloudflared")
+                .args(["tunnel", "--protocol", protocol, "run", "--token", token, "cc4linear"])
+                .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| EngineError::Webhook(format!("failed to start cloudflared: {e}")))?;
+
+            // Spawn a task to read cloudflared stderr and log connection details
+            if let Some(stderr) = child.stderr.take() {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, BufReader};
+                    let reader = BufReader::new(stderr);
+                    let mut lines = reader.lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        // ERR check first — ERR lines may also contain connIndex=
+                        if line.contains("ERR") {
+                            tracing::warn!(tunnel_log = %line, "cloudflared error");
+                        } else if line.contains("Registered tunnel connection")
+                            || line.contains("Connection registered")
+                        {
+                            // Connection established: ip, location, protocol, connIndex
+                            info!(tunnel_log = %line, "cloudflared connection established");
+                        } else if line.contains("Initial protocol")
+                            || line.contains("Generated Connector ID")
+                            || line.contains("Starting tunnel")
+                            || line.contains("Version ")
+                        {
+                            info!(tunnel_log = %line, "cloudflared");
+                        } else if line.contains("INF") {
+                            tracing::debug!(tunnel_log = %line, "cloudflared");
+                        } else if line.contains("WRN") {
+                            tracing::warn!(tunnel_log = %line, "cloudflared warning");
+                        }
+                    }
+                });
+            }
+
             Some(child)
         } else {
             info!("CLOUDFLARE_TOKEN not set, skipping tunnel");

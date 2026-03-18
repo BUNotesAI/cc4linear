@@ -24,6 +24,30 @@ pub struct RepoConfig {
     pub project_keys: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelProtocol {
+    Auto,
+    Http2,
+    Quic,
+}
+
+impl TunnelProtocol {
+    pub fn as_str(&self) -> &str {
+        match self {
+            TunnelProtocol::Auto => "auto",
+            TunnelProtocol::Http2 => "http2",
+            TunnelProtocol::Quic => "quic",
+        }
+    }
+}
+
+impl Default for TunnelProtocol {
+    fn default() -> Self {
+        TunnelProtocol::Auto
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
@@ -31,7 +55,19 @@ pub struct Config {
     pub linear_workspace_name: String,
     pub linear_token: String,
     pub linear_refresh_token: Option<String>,
+    pub linear_client_id: Option<String>,
+    pub linear_client_secret: Option<String>,
+    pub webhook_secret: String,
+    pub cloudflare_token: Option<String>,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub tunnel_protocol: TunnelProtocol,
     repositories: Vec<RepoConfig>,
+}
+
+fn default_port() -> u16 {
+    3456
 }
 
 impl Config {
@@ -57,6 +93,7 @@ mod tests {
             "linearWorkspaceName": "MyWorkspace",
             "linearToken": "lin_oauth_abc",
             "linearRefreshToken": "lin_refresh_abc",
+            "webhookSecret": "whsec_test",
             "repositories": [
                 {
                     "id": "repo-1",
@@ -87,6 +124,8 @@ mod tests {
             config.linear_refresh_token,
             Some("lin_refresh_abc".to_string())
         );
+        // tunnelProtocol omitted → defaults to auto
+        assert_eq!(config.tunnel_protocol, TunnelProtocol::Auto);
 
         let repos = config.repos();
         assert_eq!(repos.len(), 2);
@@ -119,6 +158,7 @@ mod tests {
             "linearWorkspaceId": "ws",
             "linearWorkspaceName": "ws",
             "linearToken": "tok",
+            "webhookSecret": "whsec_test",
             "repositories": [
                 {
                     "id": "no-mode",
@@ -140,6 +180,7 @@ mod tests {
             "linearWorkspaceId": "ws",
             "linearWorkspaceName": "ws",
             "linearToken": "tok",
+            "webhookSecret": "whsec_test",
             "repositories": [
                 {
                     "id": "repo-keys",
@@ -165,5 +206,37 @@ mod tests {
                 "KEY3".to_string()
             ])
         );
+    }
+
+    #[test]
+    fn test_tunnel_protocol_http2() {
+        let json = r#"{
+            "linearWorkspaceId": "ws",
+            "linearWorkspaceName": "ws",
+            "linearToken": "tok",
+            "webhookSecret": "whsec_test",
+            "tunnelProtocol": "http2",
+            "repositories": []
+        }"#;
+
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(config.tunnel_protocol, TunnelProtocol::Http2);
+        assert_eq!(config.tunnel_protocol.as_str(), "http2");
+    }
+
+    #[test]
+    fn test_tunnel_protocol_quic() {
+        let json = r#"{
+            "linearWorkspaceId": "ws",
+            "linearWorkspaceName": "ws",
+            "linearToken": "tok",
+            "webhookSecret": "whsec_test",
+            "tunnelProtocol": "quic",
+            "repositories": []
+        }"#;
+
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(config.tunnel_protocol, TunnelProtocol::Quic);
+        assert_eq!(config.tunnel_protocol.as_str(), "quic");
     }
 }

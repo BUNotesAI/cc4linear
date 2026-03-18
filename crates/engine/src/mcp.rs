@@ -1,4 +1,4 @@
-/// MCP (Model Context Protocol) JSON-RPC endpoint for cyrus-tools.
+/// MCP (Model Context Protocol) JSON-RPC endpoint for cc4linear-tools.
 ///
 /// Implements a minimal JSON-RPC 2.0 handler that exposes tools to CC:
 /// - `linear_query`: forwards a GraphQL query to Linear API

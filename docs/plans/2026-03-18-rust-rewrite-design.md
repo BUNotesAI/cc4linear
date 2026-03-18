@@ -54,7 +54,7 @@ impl Engine {
 | `workdir` | Project → git worktree 创建/清理；Workspace → 直接返回 repo path |
 | `prompt` | 系统 prompt + issue context + XML 组装 |
 | `config` | serde 反序列化 config.json + dotenvy 加载 .env + notify 热更新 |
-| `mcp` | cyrus-tools JSON-RPC handler（axum 路由） |
+| `mcp` | cc4linear-tools JSON-RPC handler（axum 路由） |
 
 ### 数据流
 
@@ -333,6 +333,6 @@ struct PersistedState {
 
 ### Phase 5: 闭环
 - 输出消费 → `post_activity` 回 Linear
-- cyrus-tools MCP endpoint（axum JSON-RPC handler）
+- cc4linear-tools MCP endpoint（axum JSON-RPC handler）
 - worktree 清理
 - 端到端测试：Linear 发 issue → CC 处理 → 回复到 Linear
