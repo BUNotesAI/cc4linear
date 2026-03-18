@@ -21,8 +21,12 @@ fn default_config_path() -> PathBuf {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Default to info, but suppress noisy h2/hyper frame-level debug logs
     let filter = EnvFilter::try_from_env("CC4LINEAR_LOG_LEVEL")
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+        .add_directive("h2=info".parse().unwrap())
+        .add_directive("hyper_util=info".parse().unwrap())
+        .add_directive("hyper=info".parse().unwrap());
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let cli = Cli::parse();

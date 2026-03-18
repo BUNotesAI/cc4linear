@@ -1,7 +1,7 @@
 use serde_json::Value;
-use tracing::debug;
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // fields parsed from webhook, used as pipeline expands
 pub(crate) struct IssueMinimal {
     pub id: String,
     pub identifier: String,
@@ -37,6 +37,7 @@ impl Signal {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // fields parsed from webhook, used as pipeline expands
 pub(crate) struct IssueChanges {
     pub title: Option<String>,
     pub description: Option<String>,

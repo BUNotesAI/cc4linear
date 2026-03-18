@@ -17,6 +17,7 @@ use tracing::{debug, warn};
 use crate::linear::LinearClient;
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)] // jsonrpc field required by JSON-RPC spec, validated implicitly
 pub(crate) struct JsonRpcRequest {
     pub jsonrpc: String,
     pub id: Value,

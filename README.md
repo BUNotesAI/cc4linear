@@ -55,20 +55,29 @@ impl Engine {
 }
 ```
 
+## Installation
+
+```bash
+# Install from GitHub (requires Rust toolchain)
+cargo install --git https://github.com/BUNotesAI/cc4linear
+
+# Or clone and build locally
+git clone https://github.com/BUNotesAI/cc4linear.git
+cd cc4linear
+cargo build --release
+```
+
 ## Quick Start
 
 ```bash
-# Build
-cargo build
-
 # Run (reads ~/.cc4linear/config.json by default)
-cargo run
+cc4linear
 
 # Run with custom config path
-cargo run -- --config /path/to/config.json
+cc4linear --config /path/to/config.json
 
 # Debug logging
-CC4LINEAR_LOG_LEVEL=debug cargo run
+CC4LINEAR_LOG_LEVEL=debug cc4linear
 ```
 
 ### Configuration
@@ -87,6 +96,7 @@ Config file at `~/.cc4linear/config.json`:
   "cloudflareToken": "ey...",
   "port": 3456,
   "tunnelProtocol": "auto",
+  "projectDir": "~/.cc4linear/worktrees",
   "repositories": [
     {
       "id": "repo-uuid",
@@ -95,7 +105,6 @@ Config file at `~/.cc4linear/config.json`:
       "baseBranch": "main",
       "isActive": true,
       "mode": "project",
-      "workspaceBaseDir": null,
       "projectKeys": ["PROJ"]
     }
   ]
@@ -112,6 +121,14 @@ Config file at `~/.cc4linear/config.json`:
 | `cloudflareToken` | No | Cloudflare tunnel token (omit to skip tunnel) |
 | `port` | No | Webhook server port (default: `3456`) |
 | `tunnelProtocol` | No | `auto`, `http2`, or `quic` (default: `auto`) |
+| `projectDir` | No | Parent directory for git worktrees (default: `~/.cc4linear/worktrees`) |
+
+Each repository entry maps a local Git repo to Linear:
+
+| Field | Description |
+|-------|-------------|
+| `mode` | `project` — creates a git worktree per issue; `workspace` — uses repo path directly |
+| `projectKeys` | Linear team/project prefixes (e.g., `["PROJ"]` matches issues like `PROJ-123`). When a webhook arrives, the issue's team key is matched against this list to route it to the correct repo. Unmatched issues fall back to the first `workspace`-mode repo. |
 
 The only environment variable is `CC4LINEAR_LOG_LEVEL` (default: `info`), used by the `app` crate for log filtering.
 

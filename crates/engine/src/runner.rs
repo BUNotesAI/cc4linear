@@ -194,6 +194,7 @@ impl Runner {
         Ok(())
     }
 
+    #[allow(dead_code)] // used for session liveness checks in polling loop
     pub fn is_alive(&self) -> Result<bool, EngineError> {
         // Layer 1: pane_current_command — if it's a shell, CC has exited
         let cmd = tmux(&[
@@ -249,6 +250,7 @@ impl Runner {
 /// - `"system"` — system events (turn_duration, stop_hook_summary, etc.)
 /// - `"progress"` / `"file-history-snapshot"` — ignored
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // fields parsed from JSONL, used as activity posting expands
 pub(crate) enum CcMessage {
     /// Assistant or user message entry (raw payload for downstream processing)
     Entry {

@@ -13,6 +13,7 @@ pub enum RepoMode {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
 pub struct RepoConfig {
     pub id: String,
     pub name: String,
@@ -20,7 +21,6 @@ pub struct RepoConfig {
     pub base_branch: String,
     pub is_active: bool,
     pub mode: RepoMode,
-    pub workspace_base_dir: Option<String>,
     pub project_keys: Option<Vec<String>>,
 }
 
@@ -50,6 +50,7 @@ impl Default for TunnelProtocol {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // fields deserialized from config.json, used as features expand
 pub struct Config {
     pub linear_workspace_id: String,
     pub linear_workspace_name: String,
@@ -63,11 +64,21 @@ pub struct Config {
     pub port: u16,
     #[serde(default)]
     pub tunnel_protocol: TunnelProtocol,
+    #[serde(default = "default_project_dir")]
+    pub project_dir: String,
     repositories: Vec<RepoConfig>,
 }
 
 fn default_port() -> u16 {
     3456
+}
+
+fn default_project_dir() -> String {
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join(".cc4linear/worktrees")
+        .to_string_lossy()
+        .to_string()
 }
 
 impl Config {
@@ -102,7 +113,6 @@ mod tests {
                     "baseBranch": "main",
                     "isActive": true,
                     "mode": "project",
-                    "workspaceBaseDir": "/home/user/worktrees",
                     "projectKeys": ["PROJ"]
                 },
                 {
@@ -137,10 +147,6 @@ mod tests {
         assert!(repos[0].is_active);
         assert_eq!(repos[0].mode, RepoMode::Project);
         assert_eq!(
-            repos[0].workspace_base_dir,
-            Some("/home/user/worktrees".to_string())
-        );
-        assert_eq!(
             repos[0].project_keys,
             Some(vec!["PROJ".to_string()])
         );
@@ -148,7 +154,6 @@ mod tests {
         assert_eq!(repos[1].id, "repo-2");
         assert_eq!(repos[1].mode, RepoMode::Workspace);
         assert!(!repos[1].is_active);
-        assert_eq!(repos[1].workspace_base_dir, None);
         assert_eq!(repos[1].project_keys, None);
     }
 

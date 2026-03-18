@@ -18,6 +18,7 @@ use crate::EngineError;
 const MAX_ACTIVITY_LEN: usize = 10_000;
 
 #[derive(Debug)]
+#[allow(dead_code)] // fields used for session tracking and future cleanup
 struct ActiveSession {
     session_id: String,
     issue_id: String,
@@ -98,6 +99,21 @@ impl SessionManager {
                     continue;
                 }
             };
+
+            // Check if CC is still running in the pane (not just a shell prompt)
+            match runner.is_alive() {
+                Ok(false) => {
+                    info!(session_id = %row.session_id, pane = %pane_id, "CC exited, marking completed");
+                    self.store.complete_session(&row.session_id, "completed").ok();
+                    continue;
+                }
+                Err(e) => {
+                    warn!(session_id = %row.session_id, error = %e, "liveness check failed, skipping");
+                    self.store.complete_session(&row.session_id, "error").ok();
+                    continue;
+                }
+                Ok(true) => {} // CC still running, proceed
+            }
 
             let work_ctx = WorkContext {
                 path: PathBuf::from(&row.work_dir),
@@ -221,7 +237,7 @@ impl SessionManager {
         );
 
         // 1. Prepare workdir
-        let work_ctx = match Workdir::prepare(repo, &issue.id) {
+        let work_ctx = match Workdir::prepare(repo, &issue.id, &config.project_dir) {
             Ok(ctx) => ctx,
             Err(e) => {
                 error!(error = %e, "failed to prepare workdir");

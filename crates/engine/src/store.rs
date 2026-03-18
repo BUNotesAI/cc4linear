@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS activities (
 ";
 
 #[derive(Debug)]
+#[allow(dead_code)] // fields read from SQLite, used as query API expands
 pub(crate) struct SessionRow {
     pub session_id: String,
     pub issue_id: String,
@@ -54,6 +55,7 @@ pub(crate) struct SessionRow {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)] // fields read from SQLite, used as query API expands
 pub(crate) struct ActivityRow {
     pub id: i64,
     pub session_id: String,
@@ -116,6 +118,7 @@ impl Store {
         Ok(())
     }
 
+    #[allow(dead_code)] // query API for future use (MCP, diagnostics)
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRow>, EngineError> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -176,6 +179,7 @@ impl Store {
         Ok(result)
     }
 
+    #[allow(dead_code)]
     pub fn find_session_by_issue(&self, issue_id: &str) -> Result<Option<String>, EngineError> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -225,6 +229,7 @@ impl Store {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn get_issue_repo(&self, issue_id: &str) -> Result<Option<String>, EngineError> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -256,6 +261,7 @@ impl Store {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn get_activities(&self, session_id: &str) -> Result<Vec<ActivityRow>, EngineError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
