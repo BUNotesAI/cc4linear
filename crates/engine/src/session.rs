@@ -123,7 +123,7 @@ impl SessionManager {
                 .insert(row.session_id.clone(), active_session);
 
             // Restart JSONL poller from saved offset
-            let project_dir = resolve_project_dir(&work_ctx.path);
+            let jsonl_path = resolve_jsonl_path(&work_ctx.path, &row.session_id);
             let (msg_tx, msg_rx) = mpsc::channel::<CcMessage>(256);
             let linear = Arc::clone(&self.linear);
             let store_poll = Arc::clone(&self.store);
@@ -133,7 +133,7 @@ impl SessionManager {
             let bytes_offset = row.bytes_read as u64;
 
             tokio::spawn(runner::poll_jsonl(
-                project_dir,
+                jsonl_path,
                 msg_tx,
                 store_poll,
                 sid_poll,
@@ -322,7 +322,7 @@ impl SessionManager {
         self.store.upsert_issue_repo(&issue.id, &repo.id).ok();
 
         // 7. Spawn output collection task
-        let project_dir = resolve_project_dir(&work_ctx.path);
+        let jsonl_path = resolve_jsonl_path(&work_ctx.path, &session_id);
         let (msg_tx, msg_rx) = mpsc::channel::<CcMessage>(256);
         let linear = Arc::clone(&self.linear);
         let sid = session_id.clone();
@@ -330,8 +330,8 @@ impl SessionManager {
         let store_consume = Arc::clone(&self.store);
         let sid_poll = session_id.clone();
 
-        debug!(project_dir = %project_dir.display(), "spawning JSONL poller and output consumer");
-        tokio::spawn(runner::poll_jsonl(project_dir, msg_tx, store_poll, sid_poll, 0));
+        debug!(jsonl_path = %jsonl_path.display(), "spawning JSONL poller and output consumer");
+        tokio::spawn(runner::poll_jsonl(jsonl_path, msg_tx, store_poll, sid_poll, 0));
         tokio::spawn(consume_output(sid, msg_rx, linear, store_consume));
     }
 
@@ -503,13 +503,21 @@ fn truncate_activity(text: &str) -> String {
 /// Resolve the CC project directory for JSONL polling.
 /// CC stores session logs in `~/.claude/projects/<key>/` where key is the
 /// workdir path with both `/` and `_` replaced by `-`.
+/// Resolve the CC project directory for JSONL polling.
+/// CC replaces `/`, `_`, and `.` with `-` in the path to form the project key.
 fn resolve_project_dir(work_path: &std::path::Path) -> PathBuf {
     let key = work_path
         .to_string_lossy()
         .replace('/', "-")
-        .replace('_', "-");
+        .replace('_', "-")
+        .replace('.', "-");
     let home = dirs::home_dir().unwrap_or_default();
     home.join(".claude/projects").join(key)
+}
+
+/// Resolve the exact JSONL file path for a CC session.
+fn resolve_jsonl_path(work_path: &std::path::Path, session_id: &str) -> PathBuf {
+    resolve_project_dir(work_path).join(format!("{session_id}.jsonl"))
 }
 
 /// Match an issue to a repository by project_key, falling back to the first
@@ -677,10 +685,17 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_project_dir_underscores() {
-        let path = std::path::Path::new("/home/user/my_workspace/some-repo");
+    fn test_resolve_project_dir_underscores_and_dots() {
+        let path = std::path::Path::new("/home/user/my_workspace/some.repo");
         let result = resolve_project_dir(path);
         let key = result.file_name().unwrap().to_string_lossy();
         assert_eq!(key, "-home-user-my-workspace-some-repo");
+    }
+
+    #[test]
+    fn test_resolve_jsonl_path() {
+        let path = std::path::Path::new("/home/user/codes/my-project");
+        let result = resolve_jsonl_path(path, "abc-123");
+        assert!(result.to_string_lossy().ends_with("-home-user-codes-my-project/abc-123.jsonl"));
     }
 }

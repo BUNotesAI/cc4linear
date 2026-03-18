@@ -112,7 +112,10 @@ impl Runner {
         }
 
         // Build CC launch command
-        let mut cc_cmd = "env -u CLAUDECODE claude --dangerously-skip-permissions".to_string();
+        // Pass --session-id so JSONL filename is deterministic: {session_id}.jsonl
+        let mut cc_cmd = format!(
+            "env -u CLAUDECODE claude --dangerously-skip-permissions --session-id {session_id}"
+        );
         if mcp_config.is_some() {
             cc_cmd.push_str(&format!(" --mcp-config {mcp_path}"));
         }
@@ -245,8 +248,11 @@ pub(crate) fn parse_jsonl_line(line: &str) -> Option<CcMessage> {
     }
 }
 
+/// Poll a specific JSONL file for CC output messages.
+/// The file path is deterministic: `{project_dir}/{linear_session_id}.jsonl`
+/// because we pass `--session-id` to CC on launch.
 pub(crate) async fn poll_jsonl(
-    project_dir: std::path::PathBuf,
+    jsonl_path: std::path::PathBuf,
     tx: mpsc::Sender<CcMessage>,
     store: std::sync::Arc<Store>,
     session_id: String,
@@ -254,22 +260,22 @@ pub(crate) async fn poll_jsonl(
 ) {
     use tokio::time::{sleep, Duration};
 
-    debug!(dir = %project_dir.display(), "waiting for JSONL file");
+    debug!(path = %jsonl_path.display(), "waiting for JSONL file");
 
-    // Wait for JSONL file to appear
+    // Wait for the specific JSONL file to appear
     let mut wait_count = 0u32;
-    let jsonl_path = loop {
-        if let Some(path) = find_latest_jsonl(&project_dir) {
-            break path;
+    loop {
+        if jsonl_path.exists() {
+            break;
         }
         wait_count += 1;
         if wait_count % 15 == 0 {
-            info!(dir = %project_dir.display(), waited_secs = wait_count * 2, "still waiting for JSONL file");
+            info!(path = %jsonl_path.display(), waited_secs = wait_count * 2, "still waiting for JSONL file");
         }
         sleep(Duration::from_secs(2)).await;
-    };
+    }
 
-    info!(path = %jsonl_path.display(), waited_secs = wait_count * 2, "found JSONL file");
+    info!(path = %jsonl_path.display(), waited_secs = wait_count * 2, "JSONL file found");
 
     let mut bytes_read: u64 = start_offset;
 
@@ -326,15 +332,6 @@ pub(crate) async fn poll_jsonl(
         store.update_bytes_read(&session_id, bytes_read as i64).ok();
         sleep(Duration::from_secs(2)).await;
     }
-}
-
-fn find_latest_jsonl(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
-        .max_by_key(|e| e.metadata().ok().and_then(|m| m.modified().ok()))
-        .map(|e| e.path())
 }
 
 #[cfg(test)]
