@@ -12,6 +12,8 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tracing::{debug, warn};
 
+use crate::types::WebhookEvent;
+
 type HmacSha256 = Hmac<Sha256>;
 
 pub(crate) struct WebhookState {
@@ -62,6 +64,11 @@ async fn handle_webhook(
     let action = payload["action"].as_str().unwrap_or("unknown");
     let event_type = payload["type"].as_str().unwrap_or("unknown");
     debug!(action, event_type, "received webhook event");
+
+    match WebhookEvent::parse(&payload) {
+        Some(event) => debug!(?event, "parsed webhook event"),
+        None => debug!(action, event_type, "unhandled webhook event type"),
+    }
 
     (StatusCode::OK, axum::Json(serde_json::json!({"success": true}))).into_response()
 }
