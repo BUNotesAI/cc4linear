@@ -27,7 +27,7 @@ impl Workdir {
             RepoMode::Project => {
                 let branch = format!("feat/{}", issue_id.to_lowercase());
                 let base_dir = repo.workspace_base_dir.as_deref().ok_or_else(|| {
-                    EngineError::Config(
+                    EngineError::Workdir(
                         "project mode requires workspaceBaseDir in config".into(),
                     )
                 })?;
@@ -64,7 +64,7 @@ impl Workdir {
             ])
             .current_dir(repo_path)
             .output()
-            .map_err(|e| EngineError::Io(e))?;
+            .map_err(|e| EngineError::Workdir(format!("git worktree add failed: {e}")))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -72,7 +72,7 @@ impl Workdir {
                 info!(%branch, "worktree already exists, reusing");
                 return Ok(());
             }
-            return Err(EngineError::Config(format!(
+            return Err(EngineError::Workdir(format!(
                 "git worktree add failed: {stderr}"
             )));
         }
@@ -80,7 +80,7 @@ impl Workdir {
         Ok(())
     }
 
-    pub fn cleanup(ctx: &WorkContext) -> Result<(), EngineError> {
+    pub fn cleanup(repo_path: &Path, ctx: &WorkContext) -> Result<(), EngineError> {
         let branch = match &ctx.branch {
             Some(b) => b,
             None => return Ok(()),
@@ -94,12 +94,13 @@ impl Workdir {
 
         let output = Command::new("git")
             .args(["worktree", "remove", "--force", &ctx.path.to_string_lossy()])
+            .current_dir(repo_path)
             .output()
-            .map_err(|e| EngineError::Io(e))?;
+            .map_err(|e| EngineError::Workdir(format!("git worktree remove failed: {e}")))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(EngineError::Config(format!(
+            return Err(EngineError::Workdir(format!(
                 "git worktree remove failed: {stderr}"
             )));
         }
@@ -167,6 +168,6 @@ mod tests {
         repo.workspace_base_dir = Some("/tmp/wt".into());
         let ctx = Workdir::prepare(&repo, "UPPER-CASE-123").unwrap();
         assert_eq!(ctx.branch, Some("feat/upper-case-123".into()));
-        assert!(ctx.path.to_str().unwrap().contains("upper-case-123"));
+        assert_eq!(ctx.path, PathBuf::from("/tmp/wt/feat/upper-case-123"));
     }
 }

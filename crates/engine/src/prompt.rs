@@ -37,7 +37,7 @@ pub(crate) fn assemble(
     if !issue.labels.is_empty() {
         issue_xml.push_str(&format!(
             "<labels>{}</labels>\n",
-            issue.labels.join(", ")
+            issue.labels.iter().map(|l| xml_escape(l)).collect::<Vec<_>>().join(", ")
         ));
     }
     issue_xml.push_str("</issue>");
@@ -46,7 +46,7 @@ pub(crate) fn assemble(
     if !guidance.is_empty() {
         let items: String = guidance
             .iter()
-            .map(|g| format!("- {g}"))
+            .map(|g| format!("- {}", xml_escape(g)))
             .collect::<Vec<_>>()
             .join("\n");
         parts.push(format!("<guidance>\n{items}\n</guidance>"));

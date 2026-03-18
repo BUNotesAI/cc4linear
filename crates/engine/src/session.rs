@@ -6,6 +6,7 @@ use tracing::{info, warn};
 
 use crate::config::{Config, RepoConfig, RepoMode};
 use crate::types::{IssueMinimal, WebhookEvent};
+use crate::EngineError;
 
 #[derive(Debug, Clone)]
 pub(crate) enum SessionState {
@@ -43,7 +44,13 @@ impl SessionManager {
                 comment: _,
                 guidance: _,
             } => {
-                let repo = match_repo(config, &issue);
+                let repo = match match_repo(config, &issue) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!(error = %e, "failed to match repo for issue");
+                        return;
+                    }
+                };
                 info!(
                     session_id = %session_id,
                     issue_id = %issue.id,
@@ -111,26 +118,26 @@ impl SessionManager {
 
 /// Match an issue to a repository by project_key, falling back to the first
 /// active Workspace-mode repo.
-pub(crate) fn match_repo<'a>(config: &'a Config, issue: &IssueMinimal) -> &'a RepoConfig {
+pub(crate) fn match_repo<'a>(config: &'a Config, issue: &IssueMinimal) -> Result<&'a RepoConfig, EngineError> {
     let repos = config.repos();
 
     // First: find active repo where project_keys contains issue.project_key
-    if let Some(ref key) = issue.project_key
-        && let Some(repo) = repos.iter().find(|r| {
+    if let Some(ref key) = issue.project_key {
+        if let Some(repo) = repos.iter().find(|r| {
             r.is_active
                 && r.project_keys
                     .as_ref()
                     .is_some_and(|keys| keys.contains(key))
-        })
-    {
-        return repo;
+        }) {
+            return Ok(repo);
+        }
     }
 
     // Fallback: first active Workspace-mode repo
     repos
         .iter()
         .find(|r| r.is_active && r.mode == RepoMode::Workspace)
-        .expect("no active Workspace-mode repo available as fallback")
+        .ok_or_else(|| EngineError::Config("no active Workspace-mode repo available as fallback".into()))
 }
 
 #[cfg(test)]
@@ -189,7 +196,7 @@ mod tests {
     fn test_match_repo_by_project_key() {
         let config = make_config();
         let issue = make_issue(Some("my-project"));
-        let repo = match_repo(&config, &issue);
+        let repo = match_repo(&config, &issue).unwrap();
         assert_eq!(repo.id, "keyed");
     }
 
@@ -197,7 +204,7 @@ mod tests {
     fn test_match_repo_fallback_to_workspace() {
         let config = make_config();
         let issue = make_issue(Some("unknown-project"));
-        let repo = match_repo(&config, &issue);
+        let repo = match_repo(&config, &issue).unwrap();
         assert_eq!(repo.id, "fallback");
     }
 
@@ -232,8 +239,16 @@ mod tests {
         }"#;
         let config: Config = serde_json::from_str(json).unwrap();
         let issue = make_issue(Some("my-project"));
-        let repo = match_repo(&config, &issue);
+        let repo = match_repo(&config, &issue).unwrap();
         // Inactive repo with matching key should be skipped; falls back to active workspace
         assert_eq!(repo.id, "active-ws");
+    }
+
+    #[test]
+    fn test_match_repo_no_project_key_falls_back() {
+        let config = make_config();
+        let issue = make_issue(None);
+        let repo = match_repo(&config, &issue).unwrap();
+        assert_eq!(repo.id, "fallback");
     }
 }
