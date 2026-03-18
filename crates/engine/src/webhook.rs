@@ -14,11 +14,11 @@ use tracing::{debug, warn};
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub struct WebhookState {
-    pub webhook_secret: String,
+pub(crate) struct WebhookState {
+    pub(crate) webhook_secret: String,
 }
 
-pub fn verify_signature(body: &[u8], signature: &str, secret: &str) -> bool {
+pub(crate) fn verify_signature(body: &[u8], signature: &str, secret: &str) -> bool {
     let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
         warn!("failed to create HMAC from secret");
         return false;
@@ -28,7 +28,7 @@ pub fn verify_signature(body: &[u8], signature: &str, secret: &str) -> bool {
     expected == signature
 }
 
-pub fn webhook_router(state: WebhookState) -> Router {
+pub(crate) fn webhook_router(state: WebhookState) -> Router {
     let shared = Arc::new(state);
     Router::new()
         .route("/webhook", post(handle_webhook))
