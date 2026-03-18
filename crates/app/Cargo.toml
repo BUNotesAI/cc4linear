@@ -1,0 +1,13 @@
+[package]
+name = "cc4linear"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cc4linear-engine = { path = "../engine" }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+dirs = "6"
