@@ -137,6 +137,56 @@ impl Runner {
         &self.pane_id
     }
 
+    /// Wait for CC to be ready (interactive prompt `❯` visible).
+    /// Two phases:
+    /// 1. Trust dialog — auto-accept if detected
+    /// 2. Prompt detection — look for `❯` on its own line, then wait for MCP settle
+    pub async fn wait_for_ready(&self) -> Result<(), EngineError> {
+        use tokio::time::{sleep, Duration};
+
+        const TIMEOUT_MS: u64 = 60_000;
+        const POLL_INTERVAL_MS: u64 = 500;
+        const MCP_SETTLE_MS: u64 = 5_000;
+
+        let start = std::time::Instant::now();
+        let mut trust_handled = false;
+
+        loop {
+            if start.elapsed().as_millis() as u64 > TIMEOUT_MS {
+                warn!(pane = %self.pane_id, "CC prompt not detected after {TIMEOUT_MS}ms, proceeding anyway");
+                break;
+            }
+
+            let output = tmux(&[
+                "capture-pane", "-t", &self.pane_id, "-p", "-S", "-20",
+            ])?;
+
+            // Phase 1: Trust dialog
+            if !trust_handled && output.contains("Yes, I trust this folder") {
+                info!(pane = %self.pane_id, "trust dialog detected, auto-accepting");
+                tmux(&["send-keys", "-t", &self.pane_id, "Enter"])?;
+                trust_handled = true;
+                sleep(Duration::from_millis(2000)).await;
+                continue;
+            }
+
+            // Phase 2: Look for ❯ prompt
+            if trust_handled || !output.contains("trust this folder") {
+                let has_prompt = output.lines().any(|line| line.trim() == "❯");
+                if has_prompt {
+                    debug!(pane = %self.pane_id, "CC prompt detected, waiting for MCP settle");
+                    sleep(Duration::from_millis(MCP_SETTLE_MS)).await;
+                    info!(pane = %self.pane_id, elapsed_ms = start.elapsed().as_millis() as u64, "CC ready");
+                    break;
+                }
+            }
+
+            sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+        }
+
+        Ok(())
+    }
+
     pub fn send_prompt(&self, text: &str) -> Result<(), EngineError> {
         tmux(&["set-buffer", text, ";", "paste-buffer", "-t", &self.pane_id, "-d"])?;
         tmux(&["send-keys", "-t", &self.pane_id, "Enter"])?;

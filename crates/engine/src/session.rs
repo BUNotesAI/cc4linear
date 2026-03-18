@@ -278,11 +278,14 @@ impl SessionManager {
             }
         };
 
-        // Capture pane_id before moving runner into ActiveSession
-        // 6. Send prompt (wait for CC ready, then paste)
+        // 6. Wait for CC to be ready (poll for ❯ prompt + MCP settle)
+        if let Err(e) = runner.wait_for_ready().await {
+            error!(error = %e, "failed waiting for CC ready");
+        }
+
+        // 7. Send prompt
         if let Err(e) = runner.send_prompt(&prompt_text) {
             error!(error = %e, "failed to send initial prompt");
-            // Runner is started but prompt failed — still track it
         }
 
         // Save pane_id before runner moves into ActiveSession
