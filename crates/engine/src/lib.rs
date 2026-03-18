@@ -28,7 +28,9 @@ impl Engine {
         if let Some(dir) = config_path.parent() {
             let env_path = dir.join(".env");
             if env_path.exists() {
-                dotenvy::from_path(&env_path).ok();
+                if let Err(e) = dotenvy::from_path(&env_path) {
+                    tracing::warn!(path = %env_path.display(), error = %e, ".env load failed");
+                }
             }
         }
 
