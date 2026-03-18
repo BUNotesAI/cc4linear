@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
+use tracing::debug;
+
 use crate::EngineError;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -21,16 +23,25 @@ pub(crate) struct PersistedSession {
 impl PersistedState {
     pub fn load(path: &Path) -> Result<Self, EngineError> {
         if !path.exists() {
+            debug!(path = %path.display(), "state file not found, using defaults");
             return Ok(Self::default());
         }
         let content = std::fs::read_to_string(path)?;
-        serde_json::from_str(&content)
-            .map_err(|e| EngineError::Config(format!("failed to parse state: {e}")))
+        let state: Self = serde_json::from_str(&content)
+            .map_err(|e| EngineError::Config(format!("failed to parse state: {e}")))?;
+        debug!(
+            path = %path.display(),
+            issues = state.issue_repo_map.len(),
+            sessions = state.active_sessions.len(),
+            "state loaded"
+        );
+        Ok(state)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), EngineError> {
         let content = serde_json::to_string_pretty(self)?;
         std::fs::write(path, content)?;
+        debug!(path = %path.display(), "state saved");
         Ok(())
     }
 }

@@ -1,39 +1,60 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tokio::sync::{mpsc, RwLock};
+use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, RepoConfig, RepoMode};
+use crate::linear::LinearClient;
+use crate::prompt::{self, PromptIssue};
+use crate::runner::{self, CcMessage, Runner};
 use crate::types::{IssueMinimal, WebhookEvent};
+use crate::workdir::{WorkContext, Workdir};
 use crate::EngineError;
 
-#[derive(Debug, Clone)]
-pub(crate) enum SessionState {
-    Pending,
-    Running { pane_id: String },
-    Completed { summary: String },
-}
+/// Maximum activity body length posted to Linear (chars).
+const MAX_ACTIVITY_LEN: usize = 10_000;
 
 #[derive(Debug)]
-struct Session {
-    id: String,
+struct ActiveSession {
+    session_id: String,
     issue_id: String,
     repo_id: String,
-    state: SessionState,
+    runner: Runner,
+    work_ctx: WorkContext,
+    repo_path: String,
 }
 
 pub(crate) struct SessionManager {
-    sessions: Arc<RwLock<HashMap<String, Session>>>,
-    issue_repo_map: Arc<RwLock<HashMap<String, String>>>,
+    sessions: RwLock<HashMap<String, ActiveSession>>,
+    issue_session_map: RwLock<HashMap<String, String>>,
+    linear: Arc<LinearClient>,
 }
 
 impl SessionManager {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(linear: Arc<LinearClient>) -> Self {
         Self {
-            sessions: Arc::new(RwLock::new(HashMap::new())),
-            issue_repo_map: Arc::new(RwLock::new(HashMap::new())),
+            sessions: RwLock::new(HashMap::new()),
+            issue_session_map: RwLock::new(HashMap::new()),
+            linear,
         }
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        // try_read to avoid blocking the status check
+        self.sessions.try_read().map_or(0, |s| s.len())
+    }
+
+    pub(crate) async fn stop_all(&self) {
+        let mut sessions = self.sessions.write().await;
+        let count = sessions.len();
+        for (sid, session) in sessions.drain() {
+            if let Err(e) = session.runner.stop() {
+                warn!(session_id = %sid, error = %e, "failed to stop runner during shutdown");
+            }
+        }
+        info!(count, "stopped all sessions");
     }
 
     pub(crate) async fn handle_event(&self, event: WebhookEvent, config: &Config) {
@@ -41,58 +62,24 @@ impl SessionManager {
             WebhookEvent::SessionCreated {
                 issue,
                 session_id,
-                comment: _,
-                guidance: _,
+                comment,
+                guidance,
             } => {
-                let repo = match match_repo(config, &issue) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        warn!(error = %e, "failed to match repo for issue");
-                        return;
-                    }
-                };
-                info!(
-                    session_id = %session_id,
-                    issue_id = %issue.id,
-                    issue_identifier = %issue.identifier,
-                    repo_id = %repo.id,
-                    repo_name = %repo.name,
-                    "session created, matched repo"
-                );
-
-                // Track issue → repo mapping
-                self.issue_repo_map
-                    .write()
-                    .await
-                    .insert(issue.id.clone(), repo.id.clone());
-
-                let session = Session {
-                    id: session_id.clone(),
-                    issue_id: issue.id.clone(),
-                    repo_id: repo.id.clone(),
-                    state: SessionState::Pending,
-                };
-                self.sessions.write().await.insert(session_id, session);
-
-                // TODO: prepare workdir (worktree or direct path)
-                // TODO: assemble prompt from issue + comment + guidance
-                // TODO: launch CC runner in tmux
+                self.handle_session_created(config, *issue, session_id, comment, guidance)
+                    .await;
             }
             WebhookEvent::SessionPrompted {
                 session_id,
-                body: _,
+                body,
                 signal,
             } => {
-                info!(
-                    session_id = %session_id,
-                    signal = ?signal,
-                    "session prompted"
-                );
+                info!(session_id = %session_id, signal = ?signal, "session prompted");
 
                 let sessions = self.sessions.read().await;
-                if sessions.contains_key(&session_id) {
-                    // TODO: forward prompt to running CC session
-                    // TODO: handle signal (stop/continue/auth/select)
+                if let Some(session) = sessions.get(&session_id) {
+                    if let Err(e) = session.runner.send_prompt(&body) {
+                        error!(session_id = %session_id, error = %e, "failed to send prompt");
+                    }
                 } else {
                     warn!(session_id = %session_id, "prompt for unknown session");
                 }
@@ -104,21 +91,277 @@ impl SessionManager {
                     desc_changed = changes.previous_description.is_some(),
                     "issue updated"
                 );
-
-                // TODO: notify running session about issue changes
+                // Future: notify running session about issue changes
             }
             WebhookEvent::Unassigned { issue_id } => {
                 info!(issue_id = %issue_id, "issue unassigned");
-
-                // TODO: stop running session for this issue
+                self.stop_session_for_issue(&issue_id).await;
             }
         }
     }
+
+    async fn handle_session_created(
+        &self,
+        config: &Config,
+        issue: IssueMinimal,
+        session_id: String,
+        comment: Option<String>,
+        guidance: Vec<String>,
+    ) {
+        let repo = match match_repo(config, &issue) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, "failed to match repo for issue");
+                return;
+            }
+        };
+
+        info!(
+            session_id = %session_id,
+            issue_id = %issue.id,
+            issue_identifier = %issue.identifier,
+            repo_id = %repo.id,
+            repo_name = %repo.name,
+            mode = ?repo.mode,
+            "session created, matched repo"
+        );
+
+        // 1. Prepare workdir
+        let work_ctx = match Workdir::prepare(repo, &issue.id) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                error!(error = %e, "failed to prepare workdir");
+                return;
+            }
+        };
+
+        // 2. Create worktree if Project mode
+        if repo.mode == RepoMode::Project {
+            if let Err(e) =
+                Workdir::create_worktree(std::path::Path::new(&repo.repository_path), &work_ctx)
+            {
+                error!(error = %e, "failed to create worktree");
+                return;
+            }
+        }
+
+        // 3. Assemble prompt
+        let prompt_issue = PromptIssue {
+            identifier: issue.identifier.clone(),
+            title: issue.title.clone(),
+            description: issue.description.clone(),
+            url: issue.url.clone(),
+            branch_name: issue.branch_name.clone(),
+            labels: issue.labels.clone(),
+        };
+        let prompt_text = prompt::assemble(&prompt_issue, comment.as_deref(), &guidance);
+        debug!(prompt_len = prompt_text.len(), "prompt assembled");
+
+        // 4. Build MCP config (Linear query tool pointing to our server)
+        let port = std::env::var("CYRUS_SERVER_PORT")
+            .unwrap_or_else(|_| "3456".into());
+        let mcp_config = serde_json::json!({
+            "mcpServers": {
+                "cyrus-tools": {
+                    "type": "sse",
+                    "url": format!("http://127.0.0.1:{port}/mcp")
+                }
+            }
+        });
+
+        // 5. Launch CC runner
+        let runner = match Runner::start(
+            &work_ctx.path,
+            &repo.name,
+            &issue.id,
+            &session_id,
+            Some(&mcp_config),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                error!(error = %e, "failed to start runner");
+                return;
+            }
+        };
+
+        // 6. Send prompt (wait for CC ready, then paste)
+        if let Err(e) = runner.send_prompt(&prompt_text) {
+            error!(error = %e, "failed to send initial prompt");
+            // Runner is started but prompt failed — still track it
+        }
+
+        // Track session
+        let active = ActiveSession {
+            session_id: session_id.clone(),
+            issue_id: issue.id.clone(),
+            repo_id: repo.id.clone(),
+            runner,
+            work_ctx: work_ctx.clone(),
+            repo_path: repo.repository_path.clone(),
+        };
+
+        self.issue_session_map
+            .write()
+            .await
+            .insert(issue.id.clone(), session_id.clone());
+        self.sessions.write().await.insert(session_id.clone(), active);
+
+        debug!(session_id = %session_id, issue_id = %issue.id, "session tracked");
+
+        // 7. Spawn output collection task
+        let project_dir = resolve_project_dir(&work_ctx.path);
+        let (msg_tx, msg_rx) = mpsc::channel::<CcMessage>(256);
+        let linear = Arc::clone(&self.linear);
+        let sid = session_id.clone();
+
+        debug!(project_dir = %project_dir.display(), "spawning JSONL poller and output consumer");
+        tokio::spawn(runner::poll_jsonl(project_dir, msg_tx));
+        tokio::spawn(consume_output(sid, msg_rx, linear));
+    }
+
+    async fn stop_session_for_issue(&self, issue_id: &str) {
+        let session_id = {
+            let map = self.issue_session_map.read().await;
+            map.get(issue_id).cloned()
+        };
+
+        let Some(sid) = session_id else {
+            debug!(issue_id, "no active session for issue, nothing to stop");
+            return;
+        };
+
+        let mut sessions = self.sessions.write().await;
+        if let Some(session) = sessions.remove(&sid) {
+            if let Err(e) = session.runner.stop() {
+                warn!(session_id = %sid, error = %e, "failed to stop runner");
+            }
+
+            // Cleanup worktree if Project mode
+            if session.work_ctx.branch.is_some() {
+                if let Err(e) = Workdir::cleanup(
+                    std::path::Path::new(&session.repo_path),
+                    &session.work_ctx,
+                ) {
+                    warn!(session_id = %sid, error = %e, "worktree cleanup failed");
+                }
+            }
+
+            info!(session_id = %sid, issue_id, "session stopped");
+        }
+        self.issue_session_map.write().await.remove(issue_id);
+    }
+}
+
+/// Consume CC output messages, collect assistant text per turn, post to Linear.
+async fn consume_output(
+    session_id: String,
+    mut rx: mpsc::Receiver<CcMessage>,
+    linear: Arc<LinearClient>,
+) {
+    let mut text_buffer = String::new();
+
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            CcMessage::Entry {
+                entry_type,
+                message,
+                ..
+            } => {
+                if entry_type == "assistant" {
+                    // Extract text from content array
+                    if let Some(content) = message.get("content").and_then(|c| c.as_array()) {
+                        for item in content {
+                            if item.get("type").and_then(|t| t.as_str()) == Some("text") {
+                                if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
+                                    if !text_buffer.is_empty() {
+                                        text_buffer.push('\n');
+                                    }
+                                    text_buffer.push_str(text);
+                                }
+                            }
+                        }
+                    } else {
+                        debug!(session_id = %session_id, "assistant message has no content array");
+                    }
+                }
+            }
+            CcMessage::TurnComplete { duration_ms } => {
+                if !text_buffer.is_empty() {
+                    let body = truncate_activity(&text_buffer);
+                    debug!(
+                        session_id = %session_id,
+                        body_len = body.len(),
+                        duration_ms,
+                        "posting turn activity"
+                    );
+                    if let Err(e) = linear.post_activity(&session_id, &body, "continue").await {
+                        warn!(error = %e, "failed to post activity");
+                    }
+                    text_buffer.clear();
+                }
+            }
+        }
+    }
+
+    // Channel closed — CC exited. Post final activity if there's remaining text.
+    if !text_buffer.is_empty() {
+        let body = truncate_activity(&text_buffer);
+        info!(session_id = %session_id, "posting final activity");
+        if let Err(e) = linear.post_activity(&session_id, &body, "stop").await {
+            warn!(error = %e, "failed to post final activity");
+        }
+    } else {
+        info!(session_id = %session_id, "session output channel closed");
+    }
+}
+
+/// Truncate to MAX_ACTIVITY_LEN: 70% head + 30% tail with separator.
+fn truncate_activity(text: &str) -> String {
+    if text.len() <= MAX_ACTIVITY_LEN {
+        return text.to_string();
+    }
+
+    let separator = "\n\n... (truncated) ...\n\n";
+    let available = MAX_ACTIVITY_LEN - separator.len();
+    let head_take = available * 70 / 100;
+    let tail_take = available - head_take;
+
+    // Find safe char boundaries
+    let head_end = text
+        .char_indices()
+        .take_while(|(i, _)| *i < head_take)
+        .last()
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(head_take.min(text.len()));
+
+    let tail_start_target = text.len().saturating_sub(tail_take);
+    let tail_start = text
+        .char_indices()
+        .find(|(i, _)| *i >= tail_start_target)
+        .map(|(i, _)| i)
+        .unwrap_or(tail_start_target);
+
+    format!("{}{}{}", &text[..head_end], separator, &text[tail_start..])
+}
+
+/// Resolve the CC project directory for JSONL polling.
+/// CC stores session logs in `~/.claude/projects/<key>/` where key is the
+/// workdir path with both `/` and `_` replaced by `-`.
+fn resolve_project_dir(work_path: &std::path::Path) -> PathBuf {
+    let key = work_path
+        .to_string_lossy()
+        .replace('/', "-")
+        .replace('_', "-");
+    let home = dirs::home_dir().unwrap_or_default();
+    home.join(".claude/projects").join(key)
 }
 
 /// Match an issue to a repository by project_key, falling back to the first
 /// active Workspace-mode repo.
-pub(crate) fn match_repo<'a>(config: &'a Config, issue: &IssueMinimal) -> Result<&'a RepoConfig, EngineError> {
+pub(crate) fn match_repo<'a>(
+    config: &'a Config,
+    issue: &IssueMinimal,
+) -> Result<&'a RepoConfig, EngineError> {
     let repos = config.repos();
 
     // First: find active repo where project_keys contains issue.project_key
@@ -137,7 +380,9 @@ pub(crate) fn match_repo<'a>(config: &'a Config, issue: &IssueMinimal) -> Result
     repos
         .iter()
         .find(|r| r.is_active && r.mode == RepoMode::Workspace)
-        .ok_or_else(|| EngineError::Config("no active Workspace-mode repo available as fallback".into()))
+        .ok_or_else(|| {
+            EngineError::Config("no active Workspace-mode repo available as fallback".into())
+        })
 }
 
 #[cfg(test)]
@@ -146,15 +391,15 @@ mod tests {
 
     fn make_config() -> Config {
         let json = r#"{
+            "linearWorkspaceId": "ws",
+            "linearWorkspaceName": "ws",
+            "linearToken": "tok",
             "repositories": [
                 {
                     "id": "keyed",
                     "name": "Keyed Repo",
                     "repositoryPath": "/tmp/keyed",
                     "baseBranch": "main",
-                    "linearWorkspaceId": "ws",
-                    "linearWorkspaceName": "ws",
-                    "linearToken": "tok",
                     "workspaceBaseDir": "/tmp/wt",
                     "projectKeys": ["my-project"],
                     "isActive": true,
@@ -165,9 +410,6 @@ mod tests {
                     "name": "Fallback",
                     "repositoryPath": "/tmp/fallback",
                     "baseBranch": "main",
-                    "linearWorkspaceId": "ws",
-                    "linearWorkspaceName": "ws",
-                    "linearToken": "tok",
                     "isActive": true,
                     "mode": "workspace"
                 }
@@ -211,15 +453,15 @@ mod tests {
     #[test]
     fn test_match_repo_inactive_skipped() {
         let json = r#"{
+            "linearWorkspaceId": "ws",
+            "linearWorkspaceName": "ws",
+            "linearToken": "tok",
             "repositories": [
                 {
                     "id": "inactive-keyed",
                     "name": "Inactive Keyed",
                     "repositoryPath": "/tmp/inactive",
                     "baseBranch": "main",
-                    "linearWorkspaceId": "ws",
-                    "linearWorkspaceName": "ws",
-                    "linearToken": "tok",
                     "projectKeys": ["my-project"],
                     "isActive": false,
                     "mode": "project"
@@ -229,9 +471,6 @@ mod tests {
                     "name": "Active WS",
                     "repositoryPath": "/tmp/active",
                     "baseBranch": "main",
-                    "linearWorkspaceId": "ws",
-                    "linearWorkspaceName": "ws",
-                    "linearToken": "tok",
                     "isActive": true,
                     "mode": "workspace"
                 }
@@ -240,7 +479,6 @@ mod tests {
         let config: Config = serde_json::from_str(json).unwrap();
         let issue = make_issue(Some("my-project"));
         let repo = match_repo(&config, &issue).unwrap();
-        // Inactive repo with matching key should be skipped; falls back to active workspace
         assert_eq!(repo.id, "active-ws");
     }
 
@@ -250,5 +488,43 @@ mod tests {
         let issue = make_issue(None);
         let repo = match_repo(&config, &issue).unwrap();
         assert_eq!(repo.id, "fallback");
+    }
+
+    #[test]
+    fn test_truncate_activity_short() {
+        let text = "Hello, world!";
+        assert_eq!(truncate_activity(text), text);
+    }
+
+    #[test]
+    fn test_truncate_activity_long() {
+        let text = "A".repeat(15_000);
+        let result = truncate_activity(&text);
+        assert!(result.len() <= MAX_ACTIVITY_LEN + 50); // small margin for separator
+        assert!(result.contains("... (truncated) ..."));
+        assert!(result.starts_with("AAA"));
+        assert!(result.ends_with("AAA"));
+    }
+
+    #[test]
+    fn test_truncate_activity_exact_limit() {
+        let text = "B".repeat(MAX_ACTIVITY_LEN);
+        assert_eq!(truncate_activity(&text), text);
+    }
+
+    #[test]
+    fn test_resolve_project_dir() {
+        let path = std::path::Path::new("/home/user/codes/my-project");
+        let result = resolve_project_dir(path);
+        let key = result.file_name().unwrap().to_string_lossy();
+        assert_eq!(key, "-home-user-codes-my-project");
+    }
+
+    #[test]
+    fn test_resolve_project_dir_underscores() {
+        let path = std::path::Path::new("/home/user/my_workspace/some-repo");
+        let result = resolve_project_dir(path);
+        let key = result.file_name().unwrap().to_string_lossy();
+        assert_eq!(key, "-home-user-my-workspace-some-repo");
     }
 }

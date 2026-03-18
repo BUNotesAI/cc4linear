@@ -31,7 +31,7 @@ impl Workdir {
                         "project mode requires workspaceBaseDir in config".into(),
                     )
                 })?;
-                let path = Path::new(base_dir).join(&branch);
+                let path = Path::new(base_dir).join(&repo.name).join(&branch);
                 info!(%branch, path = %path.display(), "project mode: computed worktree path");
                 Ok(WorkContext {
                     path,
@@ -121,10 +121,6 @@ mod tests {
             repository_path: path.into(),
             mode,
             base_branch: "main".into(),
-            linear_workspace_id: "ws".into(),
-            linear_workspace_name: "ws".into(),
-            linear_token: "tok".into(),
-            linear_refresh_token: None,
             workspace_base_dir: None,
             project_keys: None,
             is_active: true,
@@ -144,7 +140,7 @@ mod tests {
         let mut repo = test_repo(RepoMode::Project, "/tmp/project-test");
         repo.workspace_base_dir = Some("/tmp/worktrees".into());
         let ctx = Workdir::prepare(&repo, "PROJ-42").unwrap();
-        assert_eq!(ctx.path, PathBuf::from("/tmp/worktrees/feat/proj-42"));
+        assert_eq!(ctx.path, PathBuf::from("/tmp/worktrees/test/feat/proj-42"));
         assert_eq!(ctx.branch, Some("feat/proj-42".into()));
     }
 
@@ -168,6 +164,6 @@ mod tests {
         repo.workspace_base_dir = Some("/tmp/wt".into());
         let ctx = Workdir::prepare(&repo, "UPPER-CASE-123").unwrap();
         assert_eq!(ctx.branch, Some("feat/upper-case-123".into()));
-        assert_eq!(ctx.path, PathBuf::from("/tmp/wt/feat/upper-case-123"));
+        assert_eq!(ctx.path, PathBuf::from("/tmp/wt/test/feat/upper-case-123"));
     }
 }

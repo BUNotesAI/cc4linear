@@ -1,4 +1,5 @@
 use serde_json::Value;
+use tracing::debug;
 
 #[derive(Debug, Clone)]
 pub(crate) struct IssueMinimal {
@@ -69,114 +70,116 @@ impl WebhookEvent {
     pub fn parse(payload: &Value) -> Option<Self> {
         let action = payload.get("action")?.as_str()?;
         let event_type = payload.get("type")?.as_str()?;
-        let data = payload.get("data")?;
 
         match (event_type, action) {
-            ("AgentSessionEvent", "create") => {
-                if let Some(session) = data.get("agentSession") {
-                    let issue_data = session.get("issue")?;
-                    let issue = IssueMinimal {
-                        id: issue_data.get("id")?.as_str()?.to_string(),
-                        identifier: issue_data.get("identifier")?.as_str()?.to_string(),
-                        title: issue_data.get("title")?.as_str()?.to_string(),
-                        description: issue_data
-                            .get("description")
-                            .and_then(|v| v.as_str())
-                            .map(String::from),
-                        url: issue_data.get("url")?.as_str()?.to_string(),
-                        branch_name: issue_data
-                            .get("branchName")
-                            .and_then(|v| v.as_str())
-                            .map(String::from),
-                        project_key: issue_data
-                            .get("project")
-                            .and_then(|p| p.get("key"))
-                            .and_then(|k| k.as_str())
-                            .map(String::from),
-                        team_key: issue_data
-                            .get("team")
-                            .and_then(|t| t.get("key"))
-                            .and_then(|k| k.as_str())?
-                            .to_string(),
-                        state_name: issue_data
-                            .get("state")
-                            .and_then(|s| s.get("name"))
-                            .and_then(|n| n.as_str())
-                            .unwrap_or("Unknown")
-                            .to_string(),
-                        state_type: issue_data
-                            .get("state")
-                            .and_then(|s| s.get("type"))
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("unknown")
-                            .to_string(),
-                        labels: issue_data
-                            .get("labels")
-                            .and_then(|l| l.get("nodes"))
-                            .and_then(|n| n.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|l| l.get("name").and_then(|n| n.as_str()))
-                                    .map(String::from)
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                    };
-
-                    let session_id = session.get("id")?.as_str()?.to_string();
-                    let comment = session
-                        .get("comment")
-                        .and_then(|c| c.get("body"))
-                        .and_then(|b| b.as_str())
-                        .map(String::from);
-                    let guidance = session
-                        .get("guidance")
-                        .and_then(|g| g.as_array())
+            ("AgentSessionEvent", "created") => {
+                // AgentSessionEvent: fields at top level (no "data" wrapper)
+                let session = payload.get("agentSession")?;
+                let issue_data = session.get("issue")?;
+                let issue = IssueMinimal {
+                    id: issue_data.get("id")?.as_str()?.to_string(),
+                    identifier: issue_data.get("identifier")?.as_str()?.to_string(),
+                    title: issue_data.get("title")?.as_str()?.to_string(),
+                    description: issue_data
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    url: issue_data.get("url")?.as_str()?.to_string(),
+                    branch_name: issue_data
+                        .get("branchName")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    project_key: issue_data
+                        .get("project")
+                        .and_then(|p| p.get("key"))
+                        .and_then(|k| k.as_str())
+                        .map(String::from),
+                    team_key: issue_data
+                        .get("team")
+                        .and_then(|t| t.get("key"))
+                        .and_then(|k| k.as_str())?
+                        .to_string(),
+                    state_name: issue_data
+                        .get("state")
+                        .and_then(|s| s.get("name"))
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("Unknown")
+                        .to_string(),
+                    state_type: issue_data
+                        .get("state")
+                        .and_then(|s| s.get("type"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    labels: issue_data
+                        .get("labels")
+                        .and_then(|l| l.get("nodes"))
+                        .and_then(|n| n.as_array())
                         .map(|arr| {
                             arr.iter()
-                                .filter_map(|v| v.as_str())
+                                .filter_map(|l| l.get("name").and_then(|n| n.as_str()))
                                 .map(String::from)
                                 .collect()
                         })
-                        .unwrap_or_default();
+                        .unwrap_or_default(),
+                };
 
-                    Some(WebhookEvent::SessionCreated {
-                        issue: Box::new(issue),
-                        session_id,
-                        comment,
-                        guidance,
-                    })
-                } else if let Some(activity) = data.get("agentActivity") {
-                    let session_id = activity.get("sessionId")?.as_str()?.to_string();
-                    let body = activity
-                        .get("content")
-                        .and_then(|c| c.get("body"))
-                        .and_then(|b| b.as_str())?
-                        .to_string();
-                    let signal = activity
-                        .get("signal")
-                        .and_then(|s| s.as_str())
-                        .and_then(Signal::parse);
+                let session_id = session.get("id")?.as_str()?.to_string();
+                let comment = session
+                    .get("comment")
+                    .and_then(|c| c.get("body"))
+                    .and_then(|b| b.as_str())
+                    .map(String::from);
 
-                    Some(WebhookEvent::SessionPrompted {
-                        session_id,
-                        body,
-                        signal,
+                // guidance is at payload top level
+                let guidance = payload
+                    .get("guidance")
+                    .and_then(|g| g.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .map(String::from)
+                            .collect()
                     })
-                } else {
-                    None
-                }
+                    .unwrap_or_default();
+
+                Some(WebhookEvent::SessionCreated {
+                    issue: Box::new(issue),
+                    session_id,
+                    comment,
+                    guidance,
+                })
             }
-            ("AppUserNotification", "create") => {
-                let notif_type = data.get("type")?.as_str()?;
-                if notif_type == "issueUnassignedFromYou" {
-                    let issue_id = data.get("issueId")?.as_str()?.to_string();
-                    Some(WebhookEvent::Unassigned { issue_id })
-                } else {
-                    None
-                }
+            ("AgentSessionEvent", "prompted") => {
+                // prompted: fields at top level, has both agentSession and agentActivity
+                let activity = payload.get("agentActivity")?;
+                let session = payload.get("agentSession")?;
+                let session_id = session.get("id")?.as_str()?.to_string();
+                let body = activity
+                    .get("content")
+                    .and_then(|c| c.get("body"))
+                    .and_then(|b| b.as_str())?
+                    .to_string();
+                let signal = activity
+                    .get("signal")
+                    .and_then(|s| s.as_str())
+                    .and_then(Signal::parse);
+
+                Some(WebhookEvent::SessionPrompted {
+                    session_id,
+                    body,
+                    signal,
+                })
+            }
+            ("AppUserNotification", "issueUnassignedFromYou") => {
+                // AppUserNotification: notification data at top level
+                let notification = payload.get("notification")?;
+                let issue_id = notification.get("issueId")?.as_str()?.to_string();
+                Some(WebhookEvent::Unassigned { issue_id })
             }
             ("Issue", "update") => {
+                // Issue: standard entity webhook with "data" wrapper
+                let data = payload.get("data")?;
                 let issue_id = data.get("id")?.as_str()?.to_string();
                 let updated_from = payload.get("updatedFrom");
                 let changes = IssueChanges {
@@ -208,29 +211,27 @@ mod tests {
     #[test]
     fn test_parse_session_created() {
         let payload = serde_json::json!({
-            "action": "create",
+            "action": "created",
             "type": "AgentSessionEvent",
-            "data": {
-                "agentSession": {
-                    "id": "sess-123",
-                    "issue": {
-                        "id": "issue-456",
-                        "identifier": "PROJ-42",
-                        "title": "Fix bug",
-                        "description": "The bug description",
-                        "url": "https://linear.app/team/issue/PROJ-42",
-                        "branchName": "feat/proj-42-fix-bug",
-                        "project": { "key": "my-project" },
-                        "team": { "key": "PROJ" },
-                        "state": { "name": "In Progress", "type": "started" },
-                        "labels": { "nodes": [{"name": "Bug"}] }
-                    },
-                    "comment": {
-                        "body": "Please fix this"
-                    },
-                    "guidance": ["Use TDD", "Write tests first"]
+            "agentSession": {
+                "id": "sess-123",
+                "issue": {
+                    "id": "issue-456",
+                    "identifier": "PROJ-42",
+                    "title": "Fix bug",
+                    "description": "The bug description",
+                    "url": "https://linear.app/team/issue/PROJ-42",
+                    "branchName": "feat/proj-42-fix-bug",
+                    "project": { "key": "my-project" },
+                    "team": { "key": "PROJ" },
+                    "state": { "name": "In Progress", "type": "started" },
+                    "labels": { "nodes": [{"name": "Bug"}] }
+                },
+                "comment": {
+                    "body": "Please fix this"
                 }
-            }
+            },
+            "guidance": ["Use TDD", "Write tests first"]
         });
 
         let event = WebhookEvent::parse(&payload).unwrap();
@@ -263,15 +264,18 @@ mod tests {
     #[test]
     fn test_parse_session_prompted() {
         let payload = serde_json::json!({
-            "action": "create",
+            "action": "prompted",
             "type": "AgentSessionEvent",
-            "data": {
-                "agentActivity": {
-                    "sessionId": "sess-123",
-                    "content": { "body": "Can you also add tests?" },
-                    "user": { "id": "usr-1", "name": "Alex" },
-                    "signal": null
-                }
+            "agentSession": {
+                "id": "sess-123",
+                "issue": { "id": "issue-1", "identifier": "PROJ-1", "title": "Test",
+                           "url": "https://linear.app/x", "team": { "key": "PROJ" },
+                           "state": { "name": "In Progress", "type": "started" } }
+            },
+            "agentActivity": {
+                "content": { "body": "Can you also add tests?" },
+                "user": { "id": "usr-1", "name": "Alex" },
+                "signal": null
             }
         });
 
@@ -293,15 +297,18 @@ mod tests {
     #[test]
     fn test_parse_stop_signal() {
         let payload = serde_json::json!({
-            "action": "create",
+            "action": "prompted",
             "type": "AgentSessionEvent",
-            "data": {
-                "agentActivity": {
-                    "sessionId": "sess-123",
-                    "content": { "body": "stop" },
-                    "user": { "id": "usr-1", "name": "Alex" },
-                    "signal": "stop"
-                }
+            "agentSession": {
+                "id": "sess-123",
+                "issue": { "id": "issue-1", "identifier": "PROJ-1", "title": "Test",
+                           "url": "https://linear.app/x", "team": { "key": "PROJ" },
+                           "state": { "name": "In Progress", "type": "started" } }
+            },
+            "agentActivity": {
+                "content": { "body": "stop" },
+                "user": { "id": "usr-1", "name": "Alex" },
+                "signal": "stop"
             }
         });
 
@@ -317,10 +324,9 @@ mod tests {
     #[test]
     fn test_parse_unassigned() {
         let payload = serde_json::json!({
-            "action": "create",
+            "action": "issueUnassignedFromYou",
             "type": "AppUserNotification",
-            "data": {
-                "type": "issueUnassignedFromYou",
+            "notification": {
                 "issueId": "issue-789"
             }
         });

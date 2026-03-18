@@ -29,6 +29,18 @@ impl LinearClient {
         let client_secret =
             std::env::var("LINEAR_CLIENT_SECRET").unwrap_or_default();
 
+        if client_id.is_empty() {
+            warn!("LINEAR_CLIENT_ID not set — token refresh will fail");
+        }
+        if client_secret.is_empty() {
+            warn!("LINEAR_CLIENT_SECRET not set — token refresh will fail");
+        }
+        debug!(
+            token_prefix = %&token.access_token[..token.access_token.len().min(15)],
+            has_refresh = token.refresh_token.is_some(),
+            "LinearClient initialized"
+        );
+
         Self {
             client: Client::new(),
             token: Arc::new(RwLock::new(token)),
@@ -72,15 +84,21 @@ impl LinearClient {
     ) -> Result<reqwest::Response, EngineError> {
         let token = self.token.read().await;
         let body = serde_json::json!({ "query": query });
+        let query_preview = &query[..query.len().min(80)];
+        debug!(query_preview, "sending GraphQL request");
 
-        self.client
+        let response = self
+            .client
             .post(LINEAR_API_URL)
             .header("Authorization", format!("Bearer {}", token.access_token))
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
             .await
-            .map_err(EngineError::Http)
+            .map_err(EngineError::Http)?;
+
+        debug!(status = %response.status(), "GraphQL response received");
+        Ok(response)
     }
 
     pub async fn refresh_token(&self) -> Result<(), EngineError> {
@@ -232,12 +250,14 @@ fn create_activity_mutation(
     signal: &str,
 ) -> String {
     let escaped_body = escape_graphql_string(body);
+    // signal is a GraphQL enum — no quotes
+    // content is a JSONObject scalar — needs quoted keys
     format!(
         r#"mutation {{
   agentActivityCreate(input: {{
     agentSessionId: "{session_id}"
-    content: {{ type: "comment", body: "{escaped_body}" }}
-    signal: "{signal}"
+    content: {{ type: "response", body: "{escaped_body}" }}
+    signal: {signal}
   }}) {{
     success
   }}
@@ -288,8 +308,8 @@ mod tests {
             r#"mutation {
   agentActivityCreate(input: {
     agentSessionId: "sess-1"
-    content: { type: "comment", body: "Hello from agent" }
-    signal: "continue"
+    content: { type: "response", body: "Hello from agent" }
+    signal: continue
   }) {
     success
   }
@@ -302,15 +322,15 @@ mod tests {
         let mutation = create_activity_mutation(
             "sess-2",
             "line1\nline2\twith \"quotes\" and \\backslash",
-            "continue",
+            "stop",
         );
         assert_eq!(
             mutation,
             r#"mutation {
   agentActivityCreate(input: {
     agentSessionId: "sess-2"
-    content: { type: "comment", body: "line1\nline2\twith \"quotes\" and \\backslash" }
-    signal: "continue"
+    content: { type: "response", body: "line1\nline2\twith \"quotes\" and \\backslash" }
+    signal: stop
   }) {
     success
   }

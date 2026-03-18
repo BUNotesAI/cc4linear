@@ -10,6 +10,7 @@ use axum::{
 };
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::types::WebhookEvent;
@@ -18,6 +19,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub(crate) struct WebhookState {
     pub(crate) webhook_secret: String,
+    pub(crate) event_tx: mpsc::Sender<WebhookEvent>,
 }
 
 pub(crate) fn verify_signature(body: &[u8], signature: &str, secret: &str) -> bool {
@@ -32,12 +34,22 @@ pub(crate) fn verify_signature(body: &[u8], signature: &str, secret: &str) -> bo
     mac.verify_slice(&sig_bytes).is_ok()
 }
 
-pub(crate) fn webhook_router(state: WebhookState) -> Router {
+pub(crate) fn webhook_router(
+    state: WebhookState,
+    linear: Arc<crate::linear::LinearClient>,
+) -> Router {
     let shared = Arc::new(state);
-    Router::new()
+
+    let webhook_routes = Router::new()
         .route("/webhook", post(handle_webhook))
         .route("/status", get(handle_status))
-        .with_state(shared)
+        .with_state(shared);
+
+    let mcp_routes = Router::new()
+        .route("/mcp", post(crate::mcp::handle_mcp))
+        .with_state(linear);
+
+    webhook_routes.merge(mcp_routes)
 }
 
 async fn handle_webhook(
@@ -65,10 +77,16 @@ async fn handle_webhook(
 
     let action = payload["action"].as_str().unwrap_or("unknown");
     let event_type = payload["type"].as_str().unwrap_or("unknown");
-    debug!(action, event_type, "received webhook event");
+    let top_keys: Vec<&str> = payload.as_object().map(|o| o.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
+    debug!(action, event_type, ?top_keys, "received webhook event");
 
     match WebhookEvent::parse(&payload) {
-        Some(event) => debug!(?event, "parsed webhook event"),
+        Some(event) => {
+            debug!(?event, "parsed webhook event");
+            if let Err(e) = state.event_tx.try_send(event) {
+                warn!("failed to send webhook event: {e}");
+            }
+        }
         None => debug!(action, event_type, "unhandled webhook event type"),
     }
 

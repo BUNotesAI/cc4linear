@@ -4,12 +4,13 @@ use std::process::Command;
 
 use serde_json::Value;
 use tokio::sync::mpsc;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::EngineError;
 
-const TMUX_SESSION: &str = "cc4linear";
+const TMUX_SESSION: &str = "CC4LINEARSERVERTMUX";
 
+#[derive(Debug)]
 pub(crate) struct Runner {
     pane_id: String,
     session_id: String,
@@ -17,6 +18,7 @@ pub(crate) struct Runner {
 }
 
 fn tmux(args: &[&str]) -> Result<String, EngineError> {
+    debug!(cmd = ?args, "tmux");
     let output = Command::new("tmux")
         .args(args)
         .output()
@@ -32,13 +34,16 @@ fn ensure_session() -> Result<(), EngineError> {
     if tmux(&["has-session", "-t", TMUX_SESSION]).is_err() {
         tmux(&["new-session", "-d", "-s", TMUX_SESSION, "-x", "200", "-y", "50"])?;
         info!("created tmux session '{TMUX_SESSION}'");
+    } else {
+        debug!("reusing existing tmux session '{TMUX_SESSION}'");
     }
     Ok(())
 }
 
 fn window_name(repo_name: &str, issue_id: &str) -> String {
     let date = chrono::Local::now().format("%m%d");
-    format!("{date}-{repo_name}-{issue_id}")
+    let safe_name = repo_name.replace(' ', "-");
+    format!("{date}-{safe_name}-{issue_id}")
 }
 
 impl Runner {
@@ -90,6 +95,7 @@ impl Runner {
         if let Some(mcp) = mcp_config {
             std::fs::write(&mcp_path, serde_json::to_string_pretty(mcp).unwrap())
                 .map_err(|e| EngineError::Runner(format!("failed to write MCP config: {e}")))?;
+            debug!(path = %mcp_path, "wrote MCP config");
         }
 
         // Build CC launch command
@@ -149,15 +155,19 @@ impl Runner {
     }
 
     pub fn stop(&self) -> Result<(), EngineError> {
-        let _ = tmux(&[
+        if let Err(e) = tmux(&[
             "kill-window",
             "-t",
             &format!("{TMUX_SESSION}:{}", self.window_name),
-        ]);
+        ]) {
+            warn!(window = %self.window_name, error = %e, "failed to kill tmux window");
+        }
         info!(window = %self.window_name, "tmux window killed");
         // Clean up MCP temp file
         let mcp_path = format!("/tmp/cc4linear-mcp-{}.json", self.session_id);
-        let _ = std::fs::remove_file(&mcp_path);
+        if let Err(e) = std::fs::remove_file(&mcp_path) {
+            debug!(path = %mcp_path, error = %e, "MCP config cleanup skipped");
+        }
         Ok(())
     }
 }
@@ -171,20 +181,28 @@ impl Runner {
 #[derive(Debug, Clone)]
 pub(crate) enum CcMessage {
     /// Assistant or user message entry (raw payload for downstream processing)
-    Entry { entry_type: String, message: Value },
+    Entry {
+        entry_type: String,
+        message: Value,
+        session_id: Option<String>,
+    },
     /// Turn completed (system entry with turn_duration or stop_hook_summary)
     TurnComplete { duration_ms: u64 },
-    /// Session ID discovered
-    SessionId(String),
 }
 
 pub(crate) fn parse_jsonl_line(line: &str) -> Option<CcMessage> {
-    let v: Value = serde_json::from_str(line).ok()?;
+    let v: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => {
+            debug!(error = %e, line_prefix = %&line[..line.len().min(100)], "JSONL parse failed");
+            return None;
+        }
+    };
 
-    // Session ID discovery (present on most entries)
-    if let Some(sid) = v.get("sessionId").and_then(|s| s.as_str()) {
-        return Some(CcMessage::SessionId(sid.to_string()));
-    }
+    let session_id = v
+        .get("sessionId")
+        .and_then(|s| s.as_str())
+        .map(String::from);
 
     let entry_type = v.get("type")?.as_str()?;
     match entry_type {
@@ -193,6 +211,7 @@ pub(crate) fn parse_jsonl_line(line: &str) -> Option<CcMessage> {
             Some(CcMessage::Entry {
                 entry_type: entry_type.to_string(),
                 message,
+                session_id,
             })
         }
         "system" => {
@@ -212,35 +231,53 @@ pub(crate) fn parse_jsonl_line(line: &str) -> Option<CcMessage> {
 pub(crate) async fn poll_jsonl(project_dir: std::path::PathBuf, tx: mpsc::Sender<CcMessage>) {
     use tokio::time::{sleep, Duration};
 
+    debug!(dir = %project_dir.display(), "waiting for JSONL file");
+
     // Wait for JSONL file to appear
+    let mut wait_count = 0u32;
     let jsonl_path = loop {
         if let Some(path) = find_latest_jsonl(&project_dir) {
             break path;
         }
+        wait_count += 1;
+        if wait_count % 15 == 0 {
+            info!(dir = %project_dir.display(), waited_secs = wait_count * 2, "still waiting for JSONL file");
+        }
         sleep(Duration::from_secs(2)).await;
     };
 
-    info!(path = %jsonl_path.display(), "found JSONL file");
+    info!(path = %jsonl_path.display(), waited_secs = wait_count * 2, "found JSONL file");
 
     let mut bytes_read: u64 = 0;
 
     loop {
         let file = match std::fs::File::open(&jsonl_path) {
             Ok(f) => f,
-            Err(_) => {
+            Err(e) => {
+                warn!(path = %jsonl_path.display(), error = %e, "failed to open JSONL file, retrying");
                 sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
 
-        let metadata = file.metadata().unwrap();
+        let metadata = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "failed to read JSONL metadata");
+                sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+
         if metadata.len() <= bytes_read {
             sleep(Duration::from_secs(2)).await;
             continue;
         }
 
         let mut reader = BufReader::new(file);
-        reader.seek(SeekFrom::Start(bytes_read)).ok();
+        if let Err(e) = reader.seek(SeekFrom::Start(bytes_read)) {
+            warn!(offset = bytes_read, error = %e, "JSONL seek failed");
+        }
 
         let mut line = String::new();
         while reader.read_line(&mut line).unwrap_or(0) > 0 {
@@ -248,14 +285,21 @@ pub(crate) async fn poll_jsonl(project_dir: std::path::PathBuf, tx: mpsc::Sender
             if !trimmed.is_empty() {
                 if let Some(msg) = parse_jsonl_line(trimmed) {
                     if tx.send(msg).await.is_err() {
-                        return; // receiver dropped
+                        debug!("JSONL consumer dropped, stopping poll");
+                        return;
                     }
                 }
             }
             line.clear();
         }
 
-        bytes_read = reader.stream_position().unwrap_or(bytes_read);
+        bytes_read = match reader.stream_position() {
+            Ok(pos) => pos,
+            Err(e) => {
+                warn!(error = %e, "failed to get stream position");
+                bytes_read
+            }
+        };
         sleep(Duration::from_secs(2)).await;
     }
 }
@@ -274,13 +318,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_assistant_entry() {
+    fn test_parse_assistant_entry_with_session_id() {
         let line = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello"}]},"sessionId":"abc-123","timestamp":"2025-03-18T10:30:45Z"}"#;
         let msg = parse_jsonl_line(line).unwrap();
-        // First match should be SessionId (sessionId field present)
         match msg {
-            CcMessage::SessionId(id) => assert_eq!(id, "abc-123"),
-            _ => panic!("expected SessionId"),
+            CcMessage::Entry {
+                entry_type,
+                message,
+                session_id,
+            } => {
+                assert_eq!(entry_type, "assistant");
+                assert!(message.get("content").is_some());
+                assert_eq!(session_id, Some("abc-123".into()));
+            }
+            _ => panic!("expected Entry"),
         }
     }
 
@@ -289,9 +340,14 @@ mod tests {
         let line = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello"}]},"timestamp":"2025-03-18T10:30:45Z"}"#;
         let msg = parse_jsonl_line(line).unwrap();
         match msg {
-            CcMessage::Entry { entry_type, message } => {
+            CcMessage::Entry {
+                entry_type,
+                message,
+                session_id,
+            } => {
                 assert_eq!(entry_type, "assistant");
                 assert!(message.get("content").is_some());
+                assert!(session_id.is_none());
             }
             _ => panic!("expected Entry"),
         }
