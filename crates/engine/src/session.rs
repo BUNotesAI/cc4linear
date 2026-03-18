@@ -60,6 +60,97 @@ impl SessionManager {
         info!(count, "stopped all sessions");
     }
 
+    /// Restore active sessions from SQLite on restart.
+    /// For each session with status='running', reconnect to the tmux pane,
+    /// rebuild in-memory state, and restart JSONL polling from the saved byte offset.
+    pub(crate) async fn restore_sessions(&self) {
+        let active = match self.store.get_active_sessions() {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(error = %e, "failed to load active sessions from database");
+                return;
+            }
+        };
+
+        if active.is_empty() {
+            debug!("no active sessions to restore");
+            return;
+        }
+
+        info!(count = active.len(), "restoring sessions from database");
+
+        for row in active {
+            let pane_id = match &row.pane_id {
+                Some(id) if !id.is_empty() => id.clone(),
+                _ => {
+                    warn!(session_id = %row.session_id, "no pane_id, marking completed");
+                    self.store.complete_session(&row.session_id, "error").ok();
+                    continue;
+                }
+            };
+
+            // Try reconnecting to tmux pane
+            let runner = match Runner::reconnect(&pane_id, &row.session_id) {
+                Ok(r) => r,
+                Err(e) => {
+                    info!(session_id = %row.session_id, pane = %pane_id, error = %e, "pane gone, marking completed");
+                    self.store.complete_session(&row.session_id, "completed").ok();
+                    continue;
+                }
+            };
+
+            let work_ctx = WorkContext {
+                path: PathBuf::from(&row.work_dir),
+                branch: row.branch.clone(),
+            };
+
+            let active_session = ActiveSession {
+                session_id: row.session_id.clone(),
+                issue_id: row.issue_id.clone(),
+                repo_id: row.repo_id.clone(),
+                runner,
+                work_ctx: work_ctx.clone(),
+                repo_path: row.repo_path.clone(),
+            };
+
+            self.issue_session_map
+                .write()
+                .await
+                .insert(row.issue_id.clone(), row.session_id.clone());
+            self.sessions
+                .write()
+                .await
+                .insert(row.session_id.clone(), active_session);
+
+            // Restart JSONL poller from saved offset
+            let project_dir = resolve_project_dir(&work_ctx.path);
+            let (msg_tx, msg_rx) = mpsc::channel::<CcMessage>(256);
+            let linear = Arc::clone(&self.linear);
+            let store_poll = Arc::clone(&self.store);
+            let store_consume = Arc::clone(&self.store);
+            let sid = row.session_id.clone();
+            let sid_poll = row.session_id.clone();
+            let bytes_offset = row.bytes_read as u64;
+
+            tokio::spawn(runner::poll_jsonl(
+                project_dir,
+                msg_tx,
+                store_poll,
+                sid_poll,
+                bytes_offset,
+            ));
+            tokio::spawn(consume_output(sid, msg_rx, linear, store_consume));
+
+            info!(
+                session_id = %row.session_id,
+                issue = %row.issue_identifier,
+                pane = %pane_id,
+                bytes_offset,
+                "session restored"
+            );
+        }
+    }
+
     pub(crate) async fn handle_event(&self, event: WebhookEvent, config: &Config) {
         match event {
             WebhookEvent::SessionCreated {
@@ -240,7 +331,7 @@ impl SessionManager {
         let sid_poll = session_id.clone();
 
         debug!(project_dir = %project_dir.display(), "spawning JSONL poller and output consumer");
-        tokio::spawn(runner::poll_jsonl(project_dir, msg_tx, store_poll, sid_poll));
+        tokio::spawn(runner::poll_jsonl(project_dir, msg_tx, store_poll, sid_poll, 0));
         tokio::spawn(consume_output(sid, msg_rx, linear, store_consume));
     }
 

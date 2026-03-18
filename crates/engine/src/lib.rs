@@ -75,6 +75,9 @@ impl Engine {
             Arc::clone(&store),
         ));
 
+        // Restore any sessions that were active before restart
+        session_manager.restore_sessions().await;
+
         // Webhook channel (bounded, backpressure if 64 events queued)
         let (event_tx, event_rx) = mpsc::channel::<WebhookEvent>(64);
 

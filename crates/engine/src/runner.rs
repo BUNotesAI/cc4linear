@@ -48,6 +48,18 @@ fn window_name(repo_name: &str, issue_id: &str) -> String {
 }
 
 impl Runner {
+    /// Reconnect to an existing tmux pane without creating a new window.
+    /// Used for session recovery on restart.
+    pub fn reconnect(pane_id: &str, session_id: &str) -> Result<Self, EngineError> {
+        let verified = tmux(&["display-message", "-t", pane_id, "-p", "#{pane_id}"])?;
+        debug!(pane_id = %verified, "reconnected to existing pane");
+        Ok(Runner {
+            pane_id: verified,
+            session_id: session_id.to_string(),
+            window_name: String::new(), // not needed for reconnected runners
+        })
+    }
+
     pub fn start(
         work_dir: &Path,
         repo_name: &str,
@@ -238,6 +250,7 @@ pub(crate) async fn poll_jsonl(
     tx: mpsc::Sender<CcMessage>,
     store: std::sync::Arc<Store>,
     session_id: String,
+    start_offset: u64,
 ) {
     use tokio::time::{sleep, Duration};
 
@@ -258,7 +271,7 @@ pub(crate) async fn poll_jsonl(
 
     info!(path = %jsonl_path.display(), waited_secs = wait_count * 2, "found JSONL file");
 
-    let mut bytes_read: u64 = 0;
+    let mut bytes_read: u64 = start_offset;
 
     loop {
         let file = match std::fs::File::open(&jsonl_path) {
