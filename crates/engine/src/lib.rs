@@ -62,8 +62,18 @@ impl Engine {
             refresh_token: config.linear_refresh_token.clone(),
         }));
 
+        // Open persistent store
+        let db_path = config_path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("cc4linear.db");
+        let store = Arc::new(store::Store::open(&db_path)?);
+
         // Session manager
-        let session_manager = Arc::new(SessionManager::new(Arc::clone(&linear_client)));
+        let session_manager = Arc::new(SessionManager::new(
+            Arc::clone(&linear_client),
+            Arc::clone(&store),
+        ));
 
         // Webhook channel (bounded, backpressure if 64 events queued)
         let (event_tx, event_rx) = mpsc::channel::<WebhookEvent>(64);

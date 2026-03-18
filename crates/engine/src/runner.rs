@@ -6,6 +6,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::store::Store;
 use crate::EngineError;
 
 const TMUX_SESSION: &str = "CC4LINEARSERVERTMUX";
@@ -115,6 +116,10 @@ impl Runner {
             session_id: session_id.to_string(),
             window_name: win_name,
         })
+    }
+
+    pub fn pane_id(&self) -> &str {
+        &self.pane_id
     }
 
     pub fn send_prompt(&self, text: &str) -> Result<(), EngineError> {
@@ -228,7 +233,12 @@ pub(crate) fn parse_jsonl_line(line: &str) -> Option<CcMessage> {
     }
 }
 
-pub(crate) async fn poll_jsonl(project_dir: std::path::PathBuf, tx: mpsc::Sender<CcMessage>) {
+pub(crate) async fn poll_jsonl(
+    project_dir: std::path::PathBuf,
+    tx: mpsc::Sender<CcMessage>,
+    store: std::sync::Arc<Store>,
+    session_id: String,
+) {
     use tokio::time::{sleep, Duration};
 
     debug!(dir = %project_dir.display(), "waiting for JSONL file");
@@ -300,6 +310,7 @@ pub(crate) async fn poll_jsonl(project_dir: std::path::PathBuf, tx: mpsc::Sender
                 bytes_read
             }
         };
+        store.update_bytes_read(&session_id, bytes_read as i64).ok();
         sleep(Duration::from_secs(2)).await;
     }
 }

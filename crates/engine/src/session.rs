@@ -9,6 +9,7 @@ use crate::config::{Config, RepoConfig, RepoMode};
 use crate::linear::LinearClient;
 use crate::prompt::{self, PromptIssue};
 use crate::runner::{self, CcMessage, Runner};
+use crate::store::Store;
 use crate::types::{IssueMinimal, WebhookEvent};
 use crate::workdir::{WorkContext, Workdir};
 use crate::EngineError;
@@ -30,14 +31,16 @@ pub(crate) struct SessionManager {
     sessions: RwLock<HashMap<String, ActiveSession>>,
     issue_session_map: RwLock<HashMap<String, String>>,
     linear: Arc<LinearClient>,
+    store: Arc<Store>,
 }
 
 impl SessionManager {
-    pub(crate) fn new(linear: Arc<LinearClient>) -> Self {
+    pub(crate) fn new(linear: Arc<LinearClient>, store: Arc<Store>) -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
             issue_session_map: RwLock::new(HashMap::new()),
             linear,
+            store,
         }
     }
 
@@ -184,11 +187,15 @@ impl SessionManager {
             }
         };
 
+        // Capture pane_id before moving runner into ActiveSession
         // 6. Send prompt (wait for CC ready, then paste)
         if let Err(e) = runner.send_prompt(&prompt_text) {
             error!(error = %e, "failed to send initial prompt");
             // Runner is started but prompt failed — still track it
         }
+
+        // Save pane_id before runner moves into ActiveSession
+        let pane_id_str = runner.pane_id().to_string();
 
         // Track session
         let active = ActiveSession {
@@ -208,15 +215,33 @@ impl SessionManager {
 
         debug!(session_id = %session_id, issue_id = %issue.id, "session tracked");
 
+        // Persist session to store
+        if let Err(e) = self.store.insert_session(
+            &session_id,
+            &issue.id,
+            &issue.identifier,
+            &repo.id,
+            Some(pane_id_str.as_str()),
+            &work_ctx.path.to_string_lossy(),
+            work_ctx.branch.as_deref(),
+            &repo.repository_path,
+        ) {
+            warn!(error = %e, "failed to persist session");
+        }
+        self.store.upsert_issue_repo(&issue.id, &repo.id).ok();
+
         // 7. Spawn output collection task
         let project_dir = resolve_project_dir(&work_ctx.path);
         let (msg_tx, msg_rx) = mpsc::channel::<CcMessage>(256);
         let linear = Arc::clone(&self.linear);
         let sid = session_id.clone();
+        let store_poll = Arc::clone(&self.store);
+        let store_consume = Arc::clone(&self.store);
+        let sid_poll = session_id.clone();
 
         debug!(project_dir = %project_dir.display(), "spawning JSONL poller and output consumer");
-        tokio::spawn(runner::poll_jsonl(project_dir, msg_tx));
-        tokio::spawn(consume_output(sid, msg_rx, linear));
+        tokio::spawn(runner::poll_jsonl(project_dir, msg_tx, store_poll, sid_poll));
+        tokio::spawn(consume_output(sid, msg_rx, linear, store_consume));
     }
 
     async fn stop_session_for_issue(&self, issue_id: &str) {
@@ -246,6 +271,7 @@ impl SessionManager {
                 }
             }
 
+            self.store.complete_session(&sid, "completed").ok();
             info!(session_id = %sid, issue_id, "session stopped");
         }
         self.issue_session_map.write().await.remove(issue_id);
@@ -257,6 +283,7 @@ async fn consume_output(
     session_id: String,
     mut rx: mpsc::Receiver<CcMessage>,
     linear: Arc<LinearClient>,
+    store: Arc<Store>,
 ) {
     let mut text_buffer = String::new();
 
@@ -294,8 +321,30 @@ async fn consume_output(
                         duration_ms,
                         "posting turn activity"
                     );
-                    if let Err(e) = linear.post_activity(&session_id, &body, "continue").await {
-                        warn!(error = %e, "failed to post activity");
+                    match linear.post_activity(&session_id, &body, "continue").await {
+                        Ok(()) => {
+                            store
+                                .record_activity(
+                                    &session_id,
+                                    body.len() as i64,
+                                    "continue",
+                                    "ok",
+                                    None,
+                                )
+                                .ok();
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "failed to post activity");
+                            store
+                                .record_activity(
+                                    &session_id,
+                                    body.len() as i64,
+                                    "continue",
+                                    "error",
+                                    Some(&e.to_string()),
+                                )
+                                .ok();
+                        }
                     }
                     text_buffer.clear();
                 }
@@ -307,8 +356,24 @@ async fn consume_output(
     if !text_buffer.is_empty() {
         let body = truncate_activity(&text_buffer);
         info!(session_id = %session_id, "posting final activity");
-        if let Err(e) = linear.post_activity(&session_id, &body, "stop").await {
-            warn!(error = %e, "failed to post final activity");
+        match linear.post_activity(&session_id, &body, "stop").await {
+            Ok(()) => {
+                store
+                    .record_activity(&session_id, body.len() as i64, "stop", "ok", None)
+                    .ok();
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to post final activity");
+                store
+                    .record_activity(
+                        &session_id,
+                        body.len() as i64,
+                        "stop",
+                        "error",
+                        Some(&e.to_string()),
+                    )
+                    .ok();
+            }
         }
     } else {
         info!(session_id = %session_id, "session output channel closed");
