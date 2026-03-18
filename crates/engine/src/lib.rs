@@ -1,8 +1,13 @@
 mod config;
 mod error;
 mod linear;
+mod prompt;
+mod runner;
+mod session;
+mod state;
 mod types;
 mod webhook;
+mod workdir;
 
 use std::path::Path;
 
