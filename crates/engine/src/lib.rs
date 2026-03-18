@@ -6,6 +6,7 @@ mod prompt;
 mod runner;
 mod session;
 mod state;
+mod store;
 mod types;
 mod webhook;
 mod workdir;
