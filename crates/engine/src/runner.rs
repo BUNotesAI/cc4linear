@@ -359,22 +359,30 @@ pub(crate) async fn poll_jsonl(
 ) {
     use tokio::time::{sleep, Duration};
 
+    const MAX_WAIT_SECS: u64 = 300; // 5 minutes
+
     debug!(path = %jsonl_path.display(), "waiting for JSONL file");
 
-    // Wait for the specific JSONL file to appear
+    // Wait for the specific JSONL file to appear (with timeout)
     let mut wait_count = 0u32;
     loop {
         if jsonl_path.exists() {
             break;
         }
+        let waited = (wait_count as u64) * 2;
+        if waited >= MAX_WAIT_SECS {
+            warn!(path = %jsonl_path.display(), waited_secs = waited, "JSONL file never appeared, marking session completed");
+            store.complete_session(&session_id, "timeout").ok();
+            return;
+        }
         wait_count += 1;
         if wait_count % 15 == 0 {
-            info!(path = %jsonl_path.display(), waited_secs = wait_count * 2, "still waiting for JSONL file");
+            info!(path = %jsonl_path.display(), waited_secs = waited, "still waiting for JSONL file");
         }
         sleep(Duration::from_secs(2)).await;
     }
 
-    info!(path = %jsonl_path.display(), waited_secs = wait_count * 2, "JSONL file found");
+    info!(path = %jsonl_path.display(), waited_secs = wait_count as u64 * 2, "JSONL file found");
 
     let mut bytes_read: u64 = start_offset;
 
