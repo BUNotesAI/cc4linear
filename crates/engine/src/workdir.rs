@@ -15,7 +15,7 @@ pub(crate) struct WorkContext {
 pub(crate) struct Workdir;
 
 impl Workdir {
-    pub fn prepare(repo: &RepoConfig, issue_id: &str) -> Result<WorkContext, EngineError> {
+    pub fn prepare(repo: &RepoConfig, issue_id: &str, project_dir: &str) -> Result<WorkContext, EngineError> {
         match repo.mode {
             RepoMode::Workspace => {
                 info!(path = %repo.repository_path, "workspace mode: using repo path directly");
@@ -26,12 +26,7 @@ impl Workdir {
             }
             RepoMode::Project => {
                 let branch = format!("feat/{}", issue_id.to_lowercase());
-                let base_dir = repo.workspace_base_dir.as_deref().ok_or_else(|| {
-                    EngineError::Workdir(
-                        "project mode requires workspaceBaseDir in config".into(),
-                    )
-                })?;
-                let path = Path::new(base_dir).join(&repo.name).join(&branch);
+                let path = Path::new(project_dir).join(&repo.name).join(&branch);
                 info!(%branch, path = %path.display(), "project mode: computed worktree path");
                 Ok(WorkContext {
                     path,
@@ -121,7 +116,6 @@ mod tests {
             repository_path: path.into(),
             mode,
             base_branch: "main".into(),
-            workspace_base_dir: None,
             project_keys: None,
             is_active: true,
         }
@@ -130,39 +124,30 @@ mod tests {
     #[test]
     fn test_workspace_mode_returns_repo_path() {
         let repo = test_repo(RepoMode::Workspace, "/tmp/workspace-test");
-        let ctx = Workdir::prepare(&repo, "PROJ-1").unwrap();
+        let ctx = Workdir::prepare(&repo, "PROJ-1", "/tmp/worktrees").unwrap();
         assert_eq!(ctx.path, PathBuf::from("/tmp/workspace-test"));
         assert!(ctx.branch.is_none());
     }
 
     #[test]
     fn test_project_mode_computes_worktree_path() {
-        let mut repo = test_repo(RepoMode::Project, "/tmp/project-test");
-        repo.workspace_base_dir = Some("/tmp/worktrees".into());
-        let ctx = Workdir::prepare(&repo, "PROJ-42").unwrap();
+        let repo = test_repo(RepoMode::Project, "/tmp/project-test");
+        let ctx = Workdir::prepare(&repo, "PROJ-42", "/tmp/worktrees").unwrap();
         assert_eq!(ctx.path, PathBuf::from("/tmp/worktrees/test/feat/proj-42"));
         assert_eq!(ctx.branch, Some("feat/proj-42".into()));
     }
 
     #[test]
-    fn test_project_mode_without_base_dir_errors() {
-        let repo = test_repo(RepoMode::Project, "/tmp/project-test");
-        let result = Workdir::prepare(&repo, "PROJ-1");
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn test_workspace_mode_branch_is_none() {
         let repo = test_repo(RepoMode::Workspace, "/tmp/ws");
-        let ctx = Workdir::prepare(&repo, "ANY-99").unwrap();
+        let ctx = Workdir::prepare(&repo, "ANY-99", "/tmp/worktrees").unwrap();
         assert!(ctx.branch.is_none());
     }
 
     #[test]
     fn test_issue_id_lowercased_in_branch() {
-        let mut repo = test_repo(RepoMode::Project, "/tmp/repo");
-        repo.workspace_base_dir = Some("/tmp/wt".into());
-        let ctx = Workdir::prepare(&repo, "UPPER-CASE-123").unwrap();
+        let repo = test_repo(RepoMode::Project, "/tmp/repo");
+        let ctx = Workdir::prepare(&repo, "UPPER-CASE-123", "/tmp/wt").unwrap();
         assert_eq!(ctx.branch, Some("feat/upper-case-123".into()));
         assert_eq!(ctx.path, PathBuf::from("/tmp/wt/test/feat/upper-case-123"));
     }
