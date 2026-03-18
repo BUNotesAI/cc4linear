@@ -20,10 +20,11 @@ pub(crate) struct LinearClient {
     token: Arc<RwLock<OAuthToken>>,
     client_id: String,
     client_secret: String,
+    config_path: std::path::PathBuf,
 }
 
 impl LinearClient {
-    pub fn new(token: OAuthToken, client_id: String, client_secret: String) -> Self {
+    pub fn new(token: OAuthToken, client_id: String, client_secret: String, config_path: std::path::PathBuf) -> Self {
         if client_id.is_empty() {
             warn!("linearClientId not set — token refresh will fail");
         }
@@ -41,6 +42,7 @@ impl LinearClient {
             token: Arc::new(RwLock::new(token)),
             client_id,
             client_secret,
+            config_path,
         }
     }
 
@@ -145,6 +147,35 @@ impl LinearClient {
         }
 
         info!("Linear OAuth token refreshed");
+
+        // Persist new tokens to config.json so they survive restarts
+        if let Err(e) = self.persist_tokens(&token.access_token, &token.refresh_token) {
+            warn!(error = %e, "failed to persist refreshed tokens to config.json");
+        }
+
+        Ok(())
+    }
+
+    /// Write refreshed tokens back to config.json (read-modify-write).
+    fn persist_tokens(
+        &self,
+        access_token: &str,
+        refresh_token: &Option<String>,
+    ) -> Result<(), EngineError> {
+        let content = std::fs::read_to_string(&self.config_path)?;
+        let mut config: Value = serde_json::from_str(&content)
+            .map_err(|e| EngineError::Linear(format!("failed to parse config.json: {e}")))?;
+
+        config["linearToken"] = Value::String(access_token.to_string());
+        if let Some(rt) = refresh_token {
+            config["linearRefreshToken"] = Value::String(rt.clone());
+        }
+
+        let updated = serde_json::to_string_pretty(&config)
+            .map_err(|e| EngineError::Linear(format!("failed to serialize config.json: {e}")))?;
+        std::fs::write(&self.config_path, updated)?;
+
+        debug!(path = %self.config_path.display(), "persisted refreshed tokens to config.json");
         Ok(())
     }
 

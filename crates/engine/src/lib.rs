@@ -53,6 +53,7 @@ impl Engine {
             },
             config.linear_client_id.clone().unwrap_or_default(),
             config.linear_client_secret.clone().unwrap_or_default(),
+            config_path.to_path_buf(),
         ));
 
         // Open persistent store

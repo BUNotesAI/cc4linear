@@ -1,6 +1,6 @@
 # cc4linear-rs
 
-Claude Code for Linear — a pure Rust rewrite of [cc4linear-cljs](https://github.com/user/cc4linear-cljs). Monitors Linear issues, launches fully interactive Claude Code sessions via tmux PTY control, and streams activity updates back to Linear.
+Claude Code for Linear — monitors Linear issues, launches fully interactive Claude Code sessions via tmux PTY control, and streams activity updates back to Linear.
 
 ## How It Works
 
@@ -43,8 +43,6 @@ cc4linear-rs/
 │       ├── store.rs           # SQLite persistence (rusqlite)
 │       ├── mcp.rs             # cc4linear-tools JSON-RPC handler
 │       └── error.rs           # EngineError enum
-└── docs/
-    └── plans/                 # design docs and implementation plans
 ```
 
 ### Engine Public API
