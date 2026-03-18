@@ -15,6 +15,7 @@
 - Full pipeline wired: webhook → session → workdir → prompt → runner
 - Activity posting: CC output → Linear agent activities with 70/30 truncation
 - MCP JSON-RPC endpoint for cyrus-tools (linear_query tool)
-- Persisted state (issue-repo map, active sessions)
+- SQLite persistence (`~/.cc4linear/cc4linear.db`) — sessions, issue-repo cache, activity history
+- Session recovery on restart — reconnect to existing tmux panes, resume JSONL polling from saved offset
 - Cloudflare tunnel integration
 - Tracing-based logging with CC4LINEAR_LOG_LEVEL control
