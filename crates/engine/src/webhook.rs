@@ -1,1 +1,96 @@
-// Webhook server — will be implemented in Task 4
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::{get, post},
+};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use tracing::{debug, warn};
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub struct WebhookState {
+    pub webhook_secret: String,
+}
+
+pub fn verify_signature(body: &[u8], signature: &str, secret: &str) -> bool {
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+        warn!("failed to create HMAC from secret");
+        return false;
+    };
+    mac.update(body);
+    let expected = hex::encode(mac.finalize().into_bytes());
+    expected == signature
+}
+
+pub fn webhook_router(state: WebhookState) -> Router {
+    let shared = Arc::new(state);
+    Router::new()
+        .route("/webhook", post(handle_webhook))
+        .route("/status", get(handle_status))
+        .with_state(shared)
+}
+
+async fn handle_webhook(
+    State(state): State<Arc<WebhookState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    let Some(sig) = headers.get("linear-signature").and_then(|v| v.to_str().ok()) else {
+        debug!("webhook request missing linear-signature header");
+        return (StatusCode::UNAUTHORIZED, "missing signature").into_response();
+    };
+
+    if !verify_signature(&body, sig, &state.webhook_secret) {
+        debug!("webhook signature verification failed");
+        return (StatusCode::UNAUTHORIZED, "invalid signature").into_response();
+    }
+
+    let payload: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("webhook payload is not valid JSON: {e}");
+            return (StatusCode::BAD_REQUEST, "invalid json").into_response();
+        }
+    };
+
+    let action = payload["action"].as_str().unwrap_or("unknown");
+    let event_type = payload["type"].as_str().unwrap_or("unknown");
+    debug!(action, event_type, "received webhook event");
+
+    (StatusCode::OK, axum::Json(serde_json::json!({"success": true}))).into_response()
+}
+
+async fn handle_status() -> impl IntoResponse {
+    axum::Json(serde_json::json!({"status": "ok"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_verify_signature_valid() {
+        let secret = "test-webhook-secret";
+        let body = b"hello world";
+
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body);
+        let signature = hex::encode(mac.finalize().into_bytes());
+
+        assert!(verify_signature(body, &signature, secret));
+    }
+
+    #[test]
+    fn test_verify_signature_invalid() {
+        let secret = "test-webhook-secret";
+        let body = b"hello world";
+
+        assert!(!verify_signature(body, "bad-signature", secret));
+    }
+}
