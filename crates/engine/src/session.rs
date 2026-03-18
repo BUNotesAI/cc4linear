@@ -50,6 +50,49 @@ impl SessionManager {
         self.sessions.try_read().map_or(0, |s| s.len())
     }
 
+    /// Check all active sessions for liveness and clean up dead ones.
+    /// Called periodically by the cleanup timer.
+    pub(crate) async fn cleanup_dead_sessions(&self) {
+        let session_ids: Vec<String> = {
+            let sessions = self.sessions.read().await;
+            sessions.keys().cloned().collect()
+        };
+
+        let mut dead: Vec<(String, String)> = Vec::new(); // (session_id, issue_id)
+
+        {
+            let sessions = self.sessions.read().await;
+            for sid in &session_ids {
+                if let Some(session) = sessions.get(sid) {
+                    match session.runner.is_alive() {
+                        Ok(false) => {
+                            dead.push((sid.clone(), session.issue_id.clone()));
+                        }
+                        Err(e) => {
+                            warn!(session_id = %sid, error = %e, "liveness check failed");
+                            dead.push((sid.clone(), session.issue_id.clone()));
+                        }
+                        Ok(true) => {}
+                    }
+                }
+            }
+        }
+
+        if dead.is_empty() {
+            debug!("cleanup: all sessions alive");
+            return;
+        }
+
+        let mut sessions = self.sessions.write().await;
+        let mut issue_map = self.issue_session_map.write().await;
+        for (sid, issue_id) in &dead {
+            sessions.remove(sid);
+            issue_map.remove(issue_id);
+            self.store.complete_session(sid, "completed").ok();
+            info!(session_id = %sid, issue_id = %issue_id, "cleaned up dead session");
+        }
+    }
+
     pub(crate) async fn stop_all(&self) {
         let mut sessions = self.sessions.write().await;
         let count = sessions.len();

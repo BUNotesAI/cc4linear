@@ -243,6 +243,53 @@ impl Runner {
     }
 }
 
+/// Kill tmux windows in our session that have been idle longer than `max_age_mins`.
+/// Uses `#{window_activity}` (unix epoch seconds of last activity) to determine age.
+pub(crate) fn kill_stale_windows(max_age_mins: u64) {
+    let output = match tmux(&[
+        "list-windows",
+        "-t",
+        TMUX_SESSION,
+        "-F",
+        "#{window_name}|#{window_activity}",
+    ]) {
+        Ok(o) => o,
+        Err(_) => return, // session doesn't exist yet
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let max_age_secs = max_age_mins * 60;
+    let mut killed = 0u32;
+
+    for line in output.lines() {
+        let Some((wname, activity_str)) = line.rsplit_once('|') else {
+            continue;
+        };
+        let Ok(activity) = activity_str.parse::<u64>() else {
+            continue;
+        };
+        let age_secs = now.saturating_sub(activity);
+        if age_secs > max_age_secs {
+            let age_mins = age_secs / 60;
+            if let Err(e) = tmux(&["kill-window", "-t", &format!("{TMUX_SESSION}:{wname}")]) {
+                debug!(window = %wname, error = %e, "failed to kill stale window");
+            } else {
+                info!(window = %wname, idle_mins = age_mins, "killed stale tmux window");
+                killed += 1;
+            }
+        }
+    }
+
+    if killed > 0 {
+        info!(killed, "stale window cleanup complete");
+    } else {
+        debug!("no stale windows found");
+    }
+}
+
 /// CC JSONL envelope types — matches `~/.claude/projects/<key>/<session>.jsonl` format.
 ///
 /// Each line is a JSON object with a top-level `type` field:

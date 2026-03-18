@@ -35,6 +35,7 @@ pub struct Engine {
     server_handle: JoinHandle<()>,
     tunnel_handle: Option<tokio::process::Child>,
     event_loop_handle: JoinHandle<()>,
+    cleanup_handle: JoinHandle<()>,
 }
 
 impl Engine {
@@ -146,17 +147,32 @@ impl Engine {
             None
         };
 
+        // Periodic cleanup: kill stale tmux windows + dead sessions every 30 minutes
+        let cleanup_sm = Arc::clone(&session_manager);
+        let cleanup_handle = tokio::spawn(async move {
+            use tokio::time::{sleep, Duration};
+            const INTERVAL_MINS: u64 = 30;
+            const MAX_AGE_MINS: u64 = 90;
+            loop {
+                sleep(Duration::from_secs(INTERVAL_MINS * 60)).await;
+                runner::kill_stale_windows(MAX_AGE_MINS);
+                cleanup_sm.cleanup_dead_sessions().await;
+            }
+        });
+
         Ok(Self {
             _config: config,
             session_manager,
             server_handle,
             tunnel_handle,
             event_loop_handle,
+            cleanup_handle,
         })
     }
 
     pub async fn shutdown(mut self) {
         info!("engine shutting down");
+        self.cleanup_handle.abort();
         self.event_loop_handle.abort();
         self.server_handle.abort();
         self.session_manager.stop_all().await;
