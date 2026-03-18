@@ -12,7 +12,7 @@ pub enum EngineStatus {
 pub struct Engine;
 
 impl Engine {
-    pub async fn start(config_path: &std::path::Path) -> Result<Self, EngineError> {
+    pub async fn start(_config_path: &std::path::Path) -> Result<Self, EngineError> {
         todo!()
     }
 
