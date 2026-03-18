@@ -26,8 +26,10 @@ pub(crate) fn verify_signature(body: &[u8], signature: &str, secret: &str) -> bo
         return false;
     };
     mac.update(body);
-    let expected = hex::encode(mac.finalize().into_bytes());
-    expected == signature
+    let Ok(sig_bytes) = hex::decode(signature) else {
+        return false;
+    };
+    mac.verify_slice(&sig_bytes).is_ok()
 }
 
 pub(crate) fn webhook_router(state: WebhookState) -> Router {

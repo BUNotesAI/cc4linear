@@ -304,8 +304,18 @@ mod tests {
             "line1\nline2\twith \"quotes\" and \\backslash",
             "continue",
         );
-        assert!(mutation.contains(r#"line1\nline2\twith \"quotes\" and \\backslash"#));
-        assert!(mutation.contains("sess-2"));
+        assert_eq!(
+            mutation,
+            r#"mutation {
+  agentActivityCreate(input: {
+    agentSessionId: "sess-2"
+    content: { type: "comment", body: "line1\nline2\twith \"quotes\" and \\backslash" }
+    signal: "continue"
+  }) {
+    success
+  }
+}"#
+        );
     }
 
     #[test]
