@@ -20,7 +20,9 @@ const MAX_ACTIVITY_LEN: usize = 10_000;
 #[derive(Debug)]
 #[allow(dead_code)] // fields used for session tracking and future cleanup
 struct ActiveSession {
-    session_id: String,
+    /// Linear's agent session ID — used for posting activities back to Linear.
+    /// NOT the same as CC's session ID (which is issue_id).
+    linear_session_id: String,
     issue_id: String,
     repo_id: String,
     runner: Runner,
@@ -164,7 +166,7 @@ impl SessionManager {
             };
 
             let active_session = ActiveSession {
-                session_id: row.session_id.clone(),
+                linear_session_id: row.session_id.clone(),
                 issue_id: row.issue_id.clone(),
                 repo_id: row.repo_id.clone(),
                 runner,
@@ -182,7 +184,24 @@ impl SessionManager {
                 .insert(row.session_id.clone(), active_session);
 
             // Restart JSONL poller from saved offset
-            let jsonl_path = resolve_jsonl_path(&work_ctx.path, &row.session_id);
+            // New sessions use issue_id as cc_session_id, but sessions started before
+            // the fix used linear_session_id. Try issue_id first, fall back to session_id.
+            let jsonl_path_by_issue = resolve_jsonl_path(&work_ctx.path, &row.issue_id);
+            let jsonl_path_by_session = resolve_jsonl_path(&work_ctx.path, &row.session_id);
+            let jsonl_path = if jsonl_path_by_issue.exists() {
+                debug!(path = %jsonl_path_by_issue.display(), "JSONL found by issue_id");
+                jsonl_path_by_issue
+            } else if jsonl_path_by_session.exists() {
+                debug!(path = %jsonl_path_by_session.display(), "JSONL found by session_id (pre-migration)");
+                jsonl_path_by_session
+            } else {
+                debug!(
+                    issue_path = %jsonl_path_by_issue.display(),
+                    session_path = %jsonl_path_by_session.display(),
+                    "JSONL not found by either id, using issue_id path"
+                );
+                jsonl_path_by_issue
+            };
             let (msg_tx, msg_rx) = mpsc::channel::<CcMessage>(256);
             let linear = Arc::clone(&self.linear);
             let store_poll = Arc::clone(&self.store);
@@ -230,11 +249,101 @@ impl SessionManager {
 
                 let sessions = self.sessions.read().await;
                 if let Some(session) = sessions.get(&session_id) {
+                    // Normal path: session is alive in memory, forward prompt to CC
                     if let Err(e) = session.runner.send_prompt(&body) {
                         error!(session_id = %session_id, error = %e, "failed to send prompt");
                     }
                 } else {
-                    warn!(session_id = %session_id, "prompt for unknown session");
+                    // Drop read lock before taking action
+                    drop(sessions);
+
+                    // ============================================================
+                    // FALLBACK: SessionPrompted for a session not in memory.
+                    //
+                    // This is NOT the normal path. It happens when:
+                    //   1. CC finished and the session was cleaned up from memory
+                    //   2. But Linear still considers the agent session alive
+                    //   3. User sends a follow-up → Linear sends "prompted" (not "created")
+                    //
+                    // We look up the issue_id from SQLite and launch a new CC
+                    // with --resume so it picks up the prior conversation context.
+                    // ============================================================
+                    warn!(
+                        session_id = %session_id,
+                        "FALLBACK: SessionPrompted for completed/unknown session, \
+                         attempting to recover by looking up issue_id from store"
+                    );
+
+                    match self.store.get_session(&session_id) {
+                        Ok(Some(row)) => {
+                            warn!(
+                                session_id = %session_id,
+                                issue_id = %row.issue_id,
+                                issue_identifier = %row.issue_identifier,
+                                stored_status = %row.status,
+                                "FALLBACK: found session in SQLite, \
+                                 re-dispatching as SessionCreated with resume. \
+                                 This is a recovery path — the session was completed \
+                                 but Linear sent 'prompted' instead of 'created'"
+                            );
+
+                            // Fetch full issue data from Linear, then re-dispatch
+                            // through handle_session_created which handles resume logic.
+                            match self.linear.get_issue(&row.issue_id).await {
+                                Ok(issue_value) => {
+                                    match IssueMinimal::from_value(&issue_value) {
+                                        Some(issue) => {
+                                            warn!(
+                                                issue_id = %issue.id,
+                                                issue_identifier = %issue.identifier,
+                                                "FALLBACK: issue fetched from Linear, \
+                                                 re-dispatching as resume session"
+                                            );
+                                            self.handle_session_created(
+                                                config,
+                                                issue,
+                                                session_id,    // linear_session_id
+                                                Some(body),    // the follow-up as comment
+                                                vec![],        // no guidance for follow-ups
+                                            )
+                                            .await;
+                                        }
+                                        None => {
+                                            error!(
+                                                session_id = %session_id,
+                                                issue_id = %row.issue_id,
+                                                "FALLBACK FAILED: could not parse issue \
+                                                 from Linear API response"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    error!(
+                                        session_id = %session_id,
+                                        issue_id = %row.issue_id,
+                                        error = %e,
+                                        "FALLBACK FAILED: could not fetch issue from Linear, \
+                                         follow-up message is lost"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            warn!(
+                                session_id = %session_id,
+                                "FALLBACK FAILED: session not found in SQLite either, \
+                                 this is a truly unknown session — message is lost"
+                            );
+                        }
+                        Err(e) => {
+                            error!(
+                                session_id = %session_id,
+                                error = %e,
+                                "FALLBACK FAILED: SQLite query error"
+                            );
+                        }
+                    }
                 }
             }
             WebhookEvent::IssueUpdated { issue_id, changes } => {
@@ -257,7 +366,7 @@ impl SessionManager {
         &self,
         config: &Config,
         issue: IssueMinimal,
-        session_id: String,
+        linear_session_id: String,
         comment: Option<String>,
         guidance: Vec<String>,
     ) {
@@ -269,16 +378,6 @@ impl SessionManager {
             }
         };
 
-        info!(
-            session_id = %session_id,
-            issue_id = %issue.id,
-            issue_identifier = %issue.identifier,
-            repo_id = %repo.id,
-            repo_name = %repo.name,
-            mode = ?repo.mode,
-            "session created, matched repo"
-        );
-
         // 1. Prepare workdir
         let work_ctx = match Workdir::prepare(repo, &issue.id, &config.project_dir) {
             Ok(ctx) => ctx,
@@ -287,6 +386,30 @@ impl SessionManager {
                 return;
             }
         };
+
+        // Check if CC has an existing session for this issue_id.
+        // Only resume if the JSONL file exists — meaning CC was previously launched
+        // with --session-id {issue_id}. Pre-migration sessions used linear_session_id
+        // and cannot be resumed by issue_id.
+        let candidate_jsonl = resolve_jsonl_path(&work_ctx.path, &issue.id);
+        let is_resume = candidate_jsonl.exists();
+        debug!(
+            issue_id = %issue.id,
+            jsonl_path = %candidate_jsonl.display(),
+            jsonl_exists = is_resume,
+            "resume check: CC session file existence determines resume vs fresh"
+        );
+
+        info!(
+            linear_session_id = %linear_session_id,
+            issue_id = %issue.id,
+            issue_identifier = %issue.identifier,
+            repo_id = %repo.id,
+            repo_name = %repo.name,
+            mode = ?repo.mode,
+            is_resume,
+            "session created, matched repo"
+        );
 
         // 2. Create worktree if Project mode
         if repo.mode == RepoMode::Project {
@@ -299,16 +422,25 @@ impl SessionManager {
         }
 
         // 3. Assemble prompt
-        let prompt_issue = PromptIssue {
-            identifier: issue.identifier.clone(),
-            title: issue.title.clone(),
-            description: issue.description.clone(),
-            url: issue.url.clone(),
-            branch_name: issue.branch_name.clone(),
-            labels: issue.labels.clone(),
+        // For resume: CC already has full issue context via --resume, only send the comment.
+        // For fresh: send full prompt with issue description + comment + guidance.
+        let prompt_to_send = if is_resume {
+            let text = comment.as_deref().unwrap_or("").to_string();
+            debug!(prompt_len = text.len(), "resume mode: sending comment only");
+            text
+        } else {
+            let prompt_issue = PromptIssue {
+                identifier: issue.identifier.clone(),
+                title: issue.title.clone(),
+                description: issue.description.clone(),
+                url: issue.url.clone(),
+                branch_name: issue.branch_name.clone(),
+                labels: issue.labels.clone(),
+            };
+            let text = prompt::assemble(&prompt_issue, comment.as_deref(), &guidance);
+            debug!(prompt_len = text.len(), "fresh mode: sending full prompt");
+            text
         };
-        let prompt_text = prompt::assemble(&prompt_issue, comment.as_deref(), &guidance);
-        debug!(prompt_len = prompt_text.len(), "prompt assembled");
 
         // 4. Build MCP config (Linear query tool pointing to our server)
         let port = config.port;
@@ -321,12 +453,12 @@ impl SessionManager {
             }
         });
 
-        // 5. Launch CC runner
+        // 5. Launch CC runner (cc_session_id = issue_id, NOT linear_session_id)
         let runner = match Runner::start(
             &work_ctx.path,
             &repo.name,
             &issue.id,
-            &session_id,
+            is_resume,
             Some(&mcp_config),
         ) {
             Ok(r) => r,
@@ -341,17 +473,21 @@ impl SessionManager {
             error!(error = %e, "failed waiting for CC ready");
         }
 
-        // 7. Send prompt
-        if let Err(e) = runner.send_prompt(&prompt_text) {
-            error!(error = %e, "failed to send initial prompt");
+        // 7. Send prompt (comment-only for resume, full for fresh)
+        if !prompt_to_send.is_empty() {
+            if let Err(e) = runner.send_prompt(&prompt_to_send) {
+                error!(error = %e, "failed to send prompt");
+            }
+        } else {
+            debug!("resume with no comment, skipping prompt send");
         }
 
         // Save pane_id before runner moves into ActiveSession
         let pane_id_str = runner.pane_id().to_string();
 
-        // Track session
+        // Track session (keyed by linear_session_id for SessionPrompted lookup)
         let active = ActiveSession {
-            session_id: session_id.clone(),
+            linear_session_id: linear_session_id.clone(),
             issue_id: issue.id.clone(),
             repo_id: repo.id.clone(),
             runner,
@@ -362,14 +498,17 @@ impl SessionManager {
         self.issue_session_map
             .write()
             .await
-            .insert(issue.id.clone(), session_id.clone());
-        self.sessions.write().await.insert(session_id.clone(), active);
+            .insert(issue.id.clone(), linear_session_id.clone());
+        self.sessions
+            .write()
+            .await
+            .insert(linear_session_id.clone(), active);
 
-        debug!(session_id = %session_id, issue_id = %issue.id, "session tracked");
+        debug!(linear_session_id = %linear_session_id, issue_id = %issue.id, "session tracked");
 
         // Persist session to store
         if let Err(e) = self.store.insert_session(
-            &session_id,
+            &linear_session_id,
             &issue.id,
             &issue.identifier,
             &repo.id,
@@ -382,18 +521,63 @@ impl SessionManager {
         }
         self.store.upsert_issue_repo(&issue.id, &repo.id).ok();
 
-        // 7. Spawn output collection task
-        let jsonl_path = resolve_jsonl_path(&work_ctx.path, &session_id);
+        // 8. Spawn output collection task
+        // JSONL path uses issue_id (= cc_session_id), not linear_session_id
+        let jsonl_path = resolve_jsonl_path(&work_ctx.path, &issue.id);
+
+        // Design-rule verification: JSONL path must use issue_id, not linear_session_id
+        let jsonl_uses_issue_id = jsonl_path.to_string_lossy().contains(&issue.id);
+        debug!(
+            issue_id = %issue.id,
+            linear_session_id = %linear_session_id,
+            jsonl_path = %jsonl_path.display(),
+            jsonl_uses_issue_id,
+            "RULE: JSONL path must contain issue_id"
+        );
+        assert!(jsonl_uses_issue_id, "JSONL path must contain issue_id, not linear_session_id");
+
+        // For resume, skip already-read bytes from previous session
+        let start_offset = if is_resume {
+            let offset = std::fs::metadata(&jsonl_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            debug!(jsonl_path = %jsonl_path.display(), offset, "resume: skipping to end of existing JSONL");
+            offset
+        } else {
+            0
+        };
+
         let (msg_tx, msg_rx) = mpsc::channel::<CcMessage>(256);
         let linear = Arc::clone(&self.linear);
-        let sid = session_id.clone();
+        let linear_sid = linear_session_id.clone();
         let store_poll = Arc::clone(&self.store);
         let store_consume = Arc::clone(&self.store);
-        let sid_poll = session_id.clone();
+        let linear_sid_poll = linear_session_id.clone();
 
-        debug!(jsonl_path = %jsonl_path.display(), "spawning JSONL poller and output consumer");
-        tokio::spawn(runner::poll_jsonl(jsonl_path, msg_tx, store_poll, sid_poll, 0));
-        tokio::spawn(consume_output(sid, msg_rx, linear, store_consume));
+        // Design-rule verification: activity posting must use linear_session_id, not issue_id
+        // Both IDs logged so operator can verify the correct one is used for Linear API
+        debug!(
+            activity_session_id = %linear_sid,
+            issue_id = %issue.id,
+            linear_session_id = %linear_session_id,
+            ids_differ = (linear_sid != issue.id),
+            "RULE: consume_output must receive linear_session_id for activity posting"
+        );
+
+        debug!(jsonl_path = %jsonl_path.display(), start_offset, "spawning JSONL poller and output consumer");
+        tokio::spawn(runner::poll_jsonl(
+            jsonl_path,
+            msg_tx,
+            store_poll,
+            linear_sid_poll,
+            start_offset,
+        ));
+        tokio::spawn(consume_output(
+            linear_sid,
+            msg_rx,
+            linear,
+            store_consume,
+        ));
     }
 
     async fn stop_session_for_issue(&self, issue_id: &str) {

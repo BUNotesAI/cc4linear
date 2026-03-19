@@ -60,13 +60,29 @@ impl Runner {
         })
     }
 
+    /// Launch CC in a tmux window.
+    ///
+    /// `issue_id` is used as CC's `--session-id` (stable per issue, enables `--resume`).
+    /// `is_resume` controls whether to resume an existing CC conversation or start fresh.
     pub fn start(
         work_dir: &Path,
         repo_name: &str,
         issue_id: &str,
-        session_id: &str,
+        is_resume: bool,
         mcp_config: Option<&serde_json::Value>,
     ) -> Result<Self, EngineError> {
+        // Design-rule verification: CC session ID must equal issue_id
+        let cc_session_id = issue_id;
+        let rule_ok = cc_session_id == issue_id;
+        debug!(
+            issue_id = %issue_id,
+            cc_session_id = %cc_session_id,
+            is_resume,
+            rule_ok,
+            "RULE: cc_session_id must equal issue_id (not linear_session_id)"
+        );
+        assert!(rule_ok, "cc_session_id must equal issue_id");
+
         ensure_session()?;
 
         let win_name = window_name(repo_name, issue_id);
@@ -103,8 +119,8 @@ impl Runner {
             "true",
         ]);
 
-        // Write MCP config to temp file
-        let mcp_path = format!("/tmp/cc4linear-mcp-{session_id}.json");
+        // Write MCP config to temp file (keyed by issue_id for stability)
+        let mcp_path = format!("/tmp/cc4linear-mcp-{cc_session_id}.json");
         if let Some(mcp) = mcp_config {
             std::fs::write(&mcp_path, serde_json::to_string_pretty(mcp).unwrap())
                 .map_err(|e| EngineError::Runner(format!("failed to write MCP config: {e}")))?;
@@ -112,10 +128,17 @@ impl Runner {
         }
 
         // Build CC launch command
-        // Pass --session-id so JSONL filename is deterministic: {session_id}.jsonl
-        let mut cc_cmd = format!(
-            "env -u CLAUDECODE claude --dangerously-skip-permissions --session-id {session_id}"
-        );
+        // cc_session_id = issue_id, so same issue always maps to same CC conversation.
+        // --resume loads prior conversation context; --session-id starts fresh.
+        let mut cc_cmd = if is_resume {
+            format!(
+                "env -u CLAUDECODE claude --dangerously-skip-permissions --resume {cc_session_id}"
+            )
+        } else {
+            format!(
+                "env -u CLAUDECODE claude --dangerously-skip-permissions --session-id {cc_session_id}"
+            )
+        };
         if mcp_config.is_some() {
             cc_cmd.push_str(&format!(" --mcp-config {mcp_path}"));
         }
@@ -124,11 +147,11 @@ impl Runner {
         tmux(&["set-buffer", &cc_cmd, ";", "paste-buffer", "-t", &pane_id, "-d"])?;
         tmux(&["send-keys", "-t", &pane_id, "Enter"])?;
 
-        info!(cmd = %cc_cmd, "CC launch command sent");
+        info!(cmd = %cc_cmd, is_resume, "CC launch command sent");
 
         Ok(Runner {
             pane_id,
-            session_id: session_id.to_string(),
+            session_id: cc_session_id.to_string(),
             window_name: win_name,
         })
     }

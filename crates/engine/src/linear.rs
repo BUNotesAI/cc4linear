@@ -67,6 +67,8 @@ impl LinearClient {
         }
 
         if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            warn!(status = %status, body = %body, "Linear API non-success response");
             return Err(EngineError::Linear(format!(
                 "Linear API returned {status}"
             )));
@@ -248,18 +250,10 @@ fn issue_query(id: &str) -> String {
     description
     url
     branchName
-    project {{ key name }}
+    project {{ id name }}
     team {{ key name }}
     state {{ id name type }}
     labels {{ nodes {{ name }} }}
-    comments(first: 50) {{
-      nodes {{
-        id
-        body
-        createdAt
-        user {{ id name }}
-      }}
-    }}
   }}
 }}"#
     )
@@ -311,18 +305,10 @@ mod tests {
     description
     url
     branchName
-    project { key name }
+    project { id name }
     team { key name }
     state { id name type }
     labels { nodes { name } }
-    comments(first: 50) {
-      nodes {
-        id
-        body
-        createdAt
-        user { id name }
-      }
-    }
   }
 }"#
         );

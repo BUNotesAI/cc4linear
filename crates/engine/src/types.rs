@@ -16,6 +16,59 @@ pub(crate) struct IssueMinimal {
     pub labels: Vec<String>,
 }
 
+impl IssueMinimal {
+    /// Parse an IssueMinimal from a Linear GraphQL issue JSON value.
+    /// Used both by webhook parsing and by the get_issue fallback path.
+    pub(crate) fn from_value(v: &Value) -> Option<Self> {
+        Some(IssueMinimal {
+            id: v.get("id")?.as_str()?.to_string(),
+            identifier: v.get("identifier")?.as_str()?.to_string(),
+            title: v.get("title")?.as_str()?.to_string(),
+            description: v.get("description").and_then(|d| d.as_str()).map(String::from),
+            url: v.get("url")?.as_str()?.to_string(),
+            branch_name: v.get("branchName").and_then(|b| b.as_str()).map(String::from),
+            // Webhook sends project.key; GraphQL API returns project.name (no key field).
+            // Try key first (webhook path), fall back to name (API path).
+            project_key: v
+                .get("project")
+                .and_then(|p| {
+                    p.get("key")
+                        .or_else(|| p.get("name"))
+                        .and_then(|k| k.as_str())
+                })
+                .map(String::from),
+            team_key: v
+                .get("team")
+                .and_then(|t| t.get("key"))
+                .and_then(|k| k.as_str())?
+                .to_string(),
+            state_name: v
+                .get("state")
+                .and_then(|s| s.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("Unknown")
+                .to_string(),
+            state_type: v
+                .get("state")
+                .and_then(|s| s.get("type"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("unknown")
+                .to_string(),
+            labels: v
+                .get("labels")
+                .and_then(|l| l.get("nodes"))
+                .and_then(|n| n.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|l| l.get("name").and_then(|n| n.as_str()))
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Signal {
     Stop,
@@ -77,53 +130,7 @@ impl WebhookEvent {
                 // AgentSessionEvent: fields at top level (no "data" wrapper)
                 let session = payload.get("agentSession")?;
                 let issue_data = session.get("issue")?;
-                let issue = IssueMinimal {
-                    id: issue_data.get("id")?.as_str()?.to_string(),
-                    identifier: issue_data.get("identifier")?.as_str()?.to_string(),
-                    title: issue_data.get("title")?.as_str()?.to_string(),
-                    description: issue_data
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
-                    url: issue_data.get("url")?.as_str()?.to_string(),
-                    branch_name: issue_data
-                        .get("branchName")
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
-                    project_key: issue_data
-                        .get("project")
-                        .and_then(|p| p.get("key"))
-                        .and_then(|k| k.as_str())
-                        .map(String::from),
-                    team_key: issue_data
-                        .get("team")
-                        .and_then(|t| t.get("key"))
-                        .and_then(|k| k.as_str())?
-                        .to_string(),
-                    state_name: issue_data
-                        .get("state")
-                        .and_then(|s| s.get("name"))
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("Unknown")
-                        .to_string(),
-                    state_type: issue_data
-                        .get("state")
-                        .and_then(|s| s.get("type"))
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    labels: issue_data
-                        .get("labels")
-                        .and_then(|l| l.get("nodes"))
-                        .and_then(|n| n.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|l| l.get("name").and_then(|n| n.as_str()))
-                                .map(String::from)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                };
+                let issue = IssueMinimal::from_value(issue_data)?;
 
                 let session_id = session.get("id")?.as_str()?.to_string();
                 let comment = session

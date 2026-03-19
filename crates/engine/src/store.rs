@@ -179,6 +179,21 @@ impl Store {
         Ok(result)
     }
 
+    /// Check if this issue has any prior session (regardless of status).
+    /// Used to decide whether to resume CC or start fresh.
+    pub fn has_prior_session(&self, issue_id: &str) -> Result<bool, EngineError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE issue_id = ?1",
+                params![issue_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| EngineError::Config(format!("has_prior_session failed: {e}")))?;
+        debug!(issue_id, count, "checked prior sessions for issue");
+        Ok(count > 0)
+    }
+
     #[allow(dead_code)]
     pub fn find_session_by_issue(&self, issue_id: &str) -> Result<Option<String>, EngineError> {
         let conn = self.conn.lock().unwrap();
@@ -439,6 +454,36 @@ mod tests {
 
         let not_found = store.find_session_by_issue("issue-999").unwrap();
         assert!(not_found.is_none());
+    }
+
+    #[test]
+    fn test_has_prior_session() {
+        let store = test_store();
+
+        // No sessions yet
+        assert!(!store.has_prior_session("issue-prior").unwrap());
+
+        // Insert a running session
+        store
+            .insert_session(
+                "sess-prior-1",
+                "issue-prior",
+                "PROJ-P",
+                "repo-p",
+                None,
+                "/tmp/work",
+                None,
+                "/tmp/repo",
+            )
+            .unwrap();
+        assert!(store.has_prior_session("issue-prior").unwrap());
+
+        // Complete it — still counts as prior
+        store.complete_session("sess-prior-1", "completed").unwrap();
+        assert!(store.has_prior_session("issue-prior").unwrap());
+
+        // Other issues unaffected
+        assert!(!store.has_prior_session("issue-other").unwrap());
     }
 
     #[test]
