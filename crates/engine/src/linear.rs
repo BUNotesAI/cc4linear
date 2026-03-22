@@ -181,7 +181,6 @@ impl LinearClient {
         Ok(())
     }
 
-    #[allow(dead_code)] // used for issue state management
     pub async fn get_issue(&self, id: &str) -> Result<Value, EngineError> {
         let query = issue_query(id);
         let response = self.graphql(&query).await?;
@@ -239,7 +238,6 @@ impl LinearClient {
     }
 }
 
-#[allow(dead_code)]
 fn issue_query(id: &str) -> String {
     format!(
         r#"query {{

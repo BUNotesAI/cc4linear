@@ -74,10 +74,7 @@ pub(crate) fn verify_signature(body: &[u8], signature: &str, secret: &str) -> bo
     mac.verify_slice(&sig_bytes).is_ok()
 }
 
-pub(crate) fn webhook_router(
-    state: WebhookState,
-    linear: Arc<crate::linear::LinearClient>,
-) -> Router {
+pub(crate) fn webhook_router(state: WebhookState) -> Router {
     let shared = Arc::new(state);
 
     // Rate limit: 60 requests per 60 seconds on webhook endpoint
@@ -96,17 +93,12 @@ pub(crate) fn webhook_router(
             }
         }));
 
-    // /mcp and /status are local-only — reject requests arriving via Cloudflare tunnel
-    let local_routes = Router::new()
-        .route("/mcp", post(crate::mcp::handle_mcp))
-        .with_state(linear)
-        .layer(axum::middleware::from_fn(reject_tunnel_requests));
-
+    // /status is local-only — reject requests arriving via Cloudflare tunnel
     let status_routes = Router::new()
         .route("/status", get(handle_status))
         .layer(axum::middleware::from_fn(reject_tunnel_requests));
 
-    webhook_routes.merge(local_routes).merge(status_routes)
+    webhook_routes.merge(status_routes)
 }
 
 /// Middleware that rejects requests arriving through Cloudflare tunnel.

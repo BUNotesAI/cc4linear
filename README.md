@@ -18,8 +18,7 @@ Unlike the upstream [Cyrus](https://github.com/ceedaragents/cyrus) (which uses t
 - **Input**: `tmux set-buffer` + `paste-buffer` (atomic, avoids shell interpolation)
 - **Runtime**: Claude Code in a tmux pane with all built-in tools available
 - **Output**: Reads envelope-format JSONL from `~/.claude/projects/<key>/<session>.jsonl`
-- **MCP**: Injects `cc4linear-tools` config via `--mcp-config` for `linear_query` tool
-- **Readiness**: Two-phase detection — polls for `❯` prompt + 5s MCP settle time
+- **Readiness**: Two-phase detection — polls for `❯` prompt (trust dialog auto-accept + prompt detection)
 - **Liveness**: Reverse detection via `pane_current_command` (shell = CC exited) + `capture-pane` content
 
 ## Architecture
@@ -41,7 +40,6 @@ cc4linear-rs/
 │       ├── prompt.rs          # system prompt + issue context XML assembly
 │       ├── runner.rs          # tmux lifecycle + CC launch + JSONL polling + liveness
 │       ├── store.rs           # SQLite persistence (rusqlite)
-│       ├── mcp.rs             # cc4linear-tools JSON-RPC handler
 │       └── error.rs           # EngineError enum
 ```
 

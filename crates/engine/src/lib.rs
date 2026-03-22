@@ -1,7 +1,6 @@
 mod config;
 mod error;
 mod linear;
-mod mcp;
 mod prompt;
 mod runner;
 mod session;
@@ -82,7 +81,7 @@ impl Engine {
             webhook_secret: config.webhook_secret.clone(),
             event_tx,
         };
-        let router = webhook::webhook_router(state, Arc::clone(&linear_client));
+        let router = webhook::webhook_router(state);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .map_err(|e| EngineError::Webhook(format!("failed to bind port {port}: {e}")))?;

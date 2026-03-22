@@ -14,7 +14,6 @@ const TMUX_SESSION: &str = "CC4LINEARSERVERTMUX";
 #[derive(Debug)]
 pub(crate) struct Runner {
     pane_id: String,
-    session_id: String,
     window_name: String,
 }
 
@@ -50,12 +49,11 @@ fn window_name(repo_name: &str, issue_id: &str) -> String {
 impl Runner {
     /// Reconnect to an existing tmux pane without creating a new window.
     /// Used for session recovery on restart.
-    pub fn reconnect(pane_id: &str, session_id: &str) -> Result<Self, EngineError> {
+    pub fn reconnect(pane_id: &str) -> Result<Self, EngineError> {
         let verified = tmux(&["display-message", "-t", pane_id, "-p", "#{pane_id}"])?;
         debug!(pane_id = %verified, "reconnected to existing pane");
         Ok(Runner {
             pane_id: verified,
-            session_id: session_id.to_string(),
             window_name: String::new(), // not needed for reconnected runners
         })
     }
@@ -69,7 +67,6 @@ impl Runner {
         repo_name: &str,
         issue_id: &str,
         is_resume: bool,
-        mcp_config: Option<&serde_json::Value>,
     ) -> Result<Self, EngineError> {
         // Design-rule verification: CC session ID must equal issue_id
         let cc_session_id = issue_id;
@@ -119,18 +116,10 @@ impl Runner {
             "true",
         ]);
 
-        // Write MCP config to temp file (keyed by issue_id for stability)
-        let mcp_path = format!("/tmp/cc4linear-mcp-{cc_session_id}.json");
-        if let Some(mcp) = mcp_config {
-            std::fs::write(&mcp_path, serde_json::to_string_pretty(mcp).unwrap())
-                .map_err(|e| EngineError::Runner(format!("failed to write MCP config: {e}")))?;
-            debug!(path = %mcp_path, "wrote MCP config");
-        }
-
         // Build CC launch command
         // cc_session_id = issue_id, so same issue always maps to same CC conversation.
         // --resume loads prior conversation context; --session-id starts fresh.
-        let mut cc_cmd = if is_resume {
+        let cc_cmd = if is_resume {
             format!(
                 "env -u CLAUDECODE claude --dangerously-skip-permissions --resume {cc_session_id}"
             )
@@ -139,9 +128,6 @@ impl Runner {
                 "env -u CLAUDECODE claude --dangerously-skip-permissions --session-id {cc_session_id}"
             )
         };
-        if mcp_config.is_some() {
-            cc_cmd.push_str(&format!(" --mcp-config {mcp_path}"));
-        }
 
         // Send command via set-buffer + paste-buffer in single tmux invocation (atomic, no race)
         tmux(&["set-buffer", &cc_cmd, ";", "paste-buffer", "-t", &pane_id, "-d"])?;
@@ -151,7 +137,6 @@ impl Runner {
 
         Ok(Runner {
             pane_id,
-            session_id: cc_session_id.to_string(),
             window_name: win_name,
         })
     }
@@ -163,13 +148,12 @@ impl Runner {
     /// Wait for CC to be ready (interactive prompt `❯` visible).
     /// Two phases:
     /// 1. Trust dialog — auto-accept if detected
-    /// 2. Prompt detection — look for `❯` on its own line, then wait for MCP settle
+    /// 2. Prompt detection — look for `❯` on its own line
     pub async fn wait_for_ready(&self) -> Result<(), EngineError> {
         use tokio::time::{sleep, Duration};
 
         const TIMEOUT_MS: u64 = 60_000;
         const POLL_INTERVAL_MS: u64 = 500;
-        const MCP_SETTLE_MS: u64 = 5_000;
 
         let start = std::time::Instant::now();
         let mut trust_handled = false;
@@ -197,8 +181,6 @@ impl Runner {
             if trust_handled || !output.contains("trust this folder") {
                 let has_prompt = output.lines().any(|line| line.trim() == "❯");
                 if has_prompt {
-                    debug!(pane = %self.pane_id, "CC prompt detected, waiting for MCP settle");
-                    sleep(Duration::from_millis(MCP_SETTLE_MS)).await;
                     info!(pane = %self.pane_id, elapsed_ms = start.elapsed().as_millis() as u64, "CC ready");
                     break;
                 }
@@ -257,11 +239,6 @@ impl Runner {
             warn!(window = %self.window_name, error = %e, "failed to kill tmux window");
         }
         info!(window = %self.window_name, "tmux window killed");
-        // Clean up MCP temp file
-        let mcp_path = format!("/tmp/cc4linear-mcp-{}.json", self.session_id);
-        if let Err(e) = std::fs::remove_file(&mcp_path) {
-            debug!(path = %mcp_path, error = %e, "MCP config cleanup skipped");
-        }
         Ok(())
     }
 }

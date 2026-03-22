@@ -84,8 +84,26 @@ fn default_project_dir() -> String {
 impl Config {
     pub fn load(path: &Path) -> Result<Self, EngineError> {
         let content = std::fs::read_to_string(path)?;
-        let config: Config = serde_json::from_str(&content)?;
+        let mut config: Config = serde_json::from_str(&content)?;
+        // Expand ~ to home directory in all paths
+        config.expand_tilde_paths();
         Ok(config)
+    }
+
+    /// Expand `~` prefix to the user's home directory in all path fields.
+    /// Config JSON often uses `~/.cc4linear/worktrees` but code needs absolute paths
+    /// for JSONL path computation to match what Claude Code actually uses.
+    fn expand_tilde_paths(&mut self) {
+        let home = dirs::home_dir().unwrap_or_default();
+        let expand = |s: &mut String| {
+            if s.starts_with("~/") {
+                *s = home.join(&s[2..]).to_string_lossy().to_string();
+            }
+        };
+        expand(&mut self.project_dir);
+        for repo in &mut self.repositories {
+            expand(&mut repo.repository_path);
+        }
     }
 
     pub fn repos(&self) -> &[RepoConfig] {

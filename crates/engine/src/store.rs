@@ -118,7 +118,7 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)] // query API for future use (MCP, diagnostics)
+    #[allow(dead_code)] // query API for future use (diagnostics, admin tools)
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRow>, EngineError> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
