@@ -602,15 +602,17 @@ impl SessionManager {
     }
 }
 
-/// Consume CC output messages, collect assistant text per turn, post to Linear.
+/// Consume CC output messages and post activities to Linear in real-time.
+///
+/// Posts assistant text blocks immediately as "thought" activities so users
+/// can see CC's reasoning progress during long turns, without waiting for
+/// the turn to complete. Tool_use blocks are skipped to avoid noise.
 async fn consume_output(
     session_id: String,
     mut rx: mpsc::Receiver<CcMessage>,
     linear: Arc<LinearClient>,
     store: Arc<Store>,
 ) {
-    let mut text_buffer = String::new();
-
     while let Some(msg) = rx.recv().await {
         match msg {
             CcMessage::Entry {
@@ -619,89 +621,70 @@ async fn consume_output(
                 ..
             } => {
                 if entry_type == "assistant" {
-                    // Extract text from content array
+                    // Extract text from content array (skip tool_use blocks)
+                    let mut msg_text = String::new();
                     if let Some(content) = message.get("content").and_then(|c| c.as_array()) {
                         for item in content {
                             if item.get("type").and_then(|t| t.as_str()) == Some("text") {
                                 if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
-                                    if !text_buffer.is_empty() {
-                                        text_buffer.push('\n');
+                                    if !msg_text.is_empty() {
+                                        msg_text.push('\n');
                                     }
-                                    text_buffer.push_str(text);
+                                    msg_text.push_str(text);
                                 }
                             }
                         }
                     } else {
                         debug!(session_id = %session_id, "assistant message has no content array");
                     }
+
+                    // Post immediately as thought so user sees progress in real-time
+                    if !msg_text.is_empty() {
+                        let body = truncate_activity(&msg_text);
+                        debug!(
+                            session_id = %session_id,
+                            body_len = body.len(),
+                            "posting thought activity"
+                        );
+                        match linear
+                            .post_activity(&session_id, "thought", &body, "continue")
+                            .await
+                        {
+                            Ok(()) => {
+                                store
+                                    .record_activity(
+                                        &session_id,
+                                        body.len() as i64,
+                                        "continue",
+                                        "ok",
+                                        None,
+                                    )
+                                    .ok();
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "failed to post thought activity");
+                                store
+                                    .record_activity(
+                                        &session_id,
+                                        body.len() as i64,
+                                        "continue",
+                                        "error",
+                                        Some(&e.to_string()),
+                                    )
+                                    .ok();
+                            }
+                        }
+                    }
                 }
             }
             CcMessage::TurnComplete { duration_ms } => {
-                if !text_buffer.is_empty() {
-                    let body = truncate_activity(&text_buffer);
-                    debug!(
-                        session_id = %session_id,
-                        body_len = body.len(),
-                        duration_ms,
-                        "posting turn activity"
-                    );
-                    match linear.post_activity(&session_id, &body, "continue").await {
-                        Ok(()) => {
-                            store
-                                .record_activity(
-                                    &session_id,
-                                    body.len() as i64,
-                                    "continue",
-                                    "ok",
-                                    None,
-                                )
-                                .ok();
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "failed to post activity");
-                            store
-                                .record_activity(
-                                    &session_id,
-                                    body.len() as i64,
-                                    "continue",
-                                    "error",
-                                    Some(&e.to_string()),
-                                )
-                                .ok();
-                        }
-                    }
-                    text_buffer.clear();
-                }
+                debug!(session_id = %session_id, duration_ms, "turn complete");
             }
         }
     }
 
-    // Channel closed — CC exited. Post final activity if there's remaining text.
-    if !text_buffer.is_empty() {
-        let body = truncate_activity(&text_buffer);
-        info!(session_id = %session_id, "posting final activity");
-        match linear.post_activity(&session_id, &body, "stop").await {
-            Ok(()) => {
-                store
-                    .record_activity(&session_id, body.len() as i64, "stop", "ok", None)
-                    .ok();
-            }
-            Err(e) => {
-                warn!(error = %e, "failed to post final activity");
-                store
-                    .record_activity(
-                        &session_id,
-                        body.len() as i64,
-                        "stop",
-                        "error",
-                        Some(&e.to_string()),
-                    )
-                    .ok();
-            }
-        }
-    } else {
-        info!(session_id = %session_id, "session output channel closed");
-    }
+    // Channel closed — CC exited or poll_jsonl timed out
+    info!(session_id = %session_id, "session output channel closed");
 }
 
 /// Truncate to MAX_ACTIVITY_LEN: 70% head + 30% tail with separator.

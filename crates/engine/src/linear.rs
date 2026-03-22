@@ -198,10 +198,11 @@ impl LinearClient {
     pub async fn post_activity(
         &self,
         session_id: &str,
+        content_type: &str,
         body: &str,
         signal: &str,
     ) -> Result<(), EngineError> {
-        let mutation = create_activity_mutation(session_id, body, signal);
+        let mutation = create_activity_mutation(session_id, content_type, body, signal);
         let response = self.graphql(&mutation).await?;
 
         if let Some(errors) = response.get("errors") {
@@ -267,18 +268,24 @@ fn escape_graphql_string(s: &str) -> String {
 
 fn create_activity_mutation(
     session_id: &str,
+    content_type: &str,
     body: &str,
     signal: &str,
 ) -> String {
     let escaped_body = escape_graphql_string(body);
     // signal is a GraphQL enum — no quotes
     // content is a JSONObject scalar — needs quoted keys
+    // Linear API only allows signal on "response" type activities
+    let signal_field = if content_type == "response" {
+        format!("\n    signal: {signal}")
+    } else {
+        String::new()
+    };
     format!(
         r#"mutation {{
   agentActivityCreate(input: {{
     agentSessionId: "{session_id}"
-    content: {{ type: "response", body: "{escaped_body}" }}
-    signal: {signal}
+    content: {{ type: "{content_type}", body: "{escaped_body}" }}{signal_field}
   }}) {{
     success
   }}
@@ -313,9 +320,9 @@ mod tests {
     }
 
     #[test]
-    fn test_create_activity_mutation_structure() {
+    fn test_create_activity_mutation_response() {
         let mutation =
-            create_activity_mutation("sess-1", "Hello from agent", "continue");
+            create_activity_mutation("sess-1", "response", "Hello from agent", "continue");
         assert_eq!(
             mutation,
             r#"mutation {
@@ -331,9 +338,27 @@ mod tests {
     }
 
     #[test]
+    fn test_create_activity_mutation_thought_no_signal() {
+        let mutation =
+            create_activity_mutation("sess-1", "thought", "Analyzing the codebase", "continue");
+        assert_eq!(
+            mutation,
+            r#"mutation {
+  agentActivityCreate(input: {
+    agentSessionId: "sess-1"
+    content: { type: "thought", body: "Analyzing the codebase" }
+  }) {
+    success
+  }
+}"#
+        );
+    }
+
+    #[test]
     fn test_create_activity_mutation_escapes_special_chars() {
         let mutation = create_activity_mutation(
             "sess-2",
+            "response",
             "line1\nline2\twith \"quotes\" and \\backslash",
             "stop",
         );
