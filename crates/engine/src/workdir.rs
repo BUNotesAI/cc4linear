@@ -63,7 +63,7 @@ impl Workdir {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("already exists") {
+            if stderr.contains("already exists") || stderr.contains("already checked out") {
                 info!(%branch, "worktree already exists, reusing");
                 return Ok(());
             }
