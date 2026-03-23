@@ -245,13 +245,15 @@ impl Runner {
 
 /// Kill tmux windows in our session that have been idle longer than `max_age_mins`.
 /// Uses `#{window_activity}` (unix epoch seconds of last activity) to determine age.
+/// Targets windows by `#{window_id}` (e.g. `@5`) instead of name to avoid issues
+/// with duplicate window names causing kill failures.
 pub(crate) fn kill_stale_windows(max_age_mins: u64) {
     let output = match tmux(&[
         "list-windows",
         "-t",
         TMUX_SESSION,
         "-F",
-        "#{window_name}|#{window_activity}",
+        "#{window_id}|#{window_name}|#{window_activity}",
     ]) {
         Ok(o) => o,
         Err(_) => return, // session doesn't exist yet
@@ -265,19 +267,22 @@ pub(crate) fn kill_stale_windows(max_age_mins: u64) {
     let mut killed = 0u32;
 
     for line in output.lines() {
-        let Some((wname, activity_str)) = line.rsplit_once('|') else {
+        // Format: "@id|window_name|activity_epoch"
+        let parts: Vec<&str> = line.splitn(3, '|').collect();
+        if parts.len() < 3 {
             continue;
-        };
+        }
+        let (wid, wname, activity_str) = (parts[0], parts[1], parts[2]);
         let Ok(activity) = activity_str.parse::<u64>() else {
             continue;
         };
         let age_secs = now.saturating_sub(activity);
         if age_secs > max_age_secs {
             let age_mins = age_secs / 60;
-            if let Err(e) = tmux(&["kill-window", "-t", &format!("{TMUX_SESSION}:{wname}")]) {
-                debug!(window = %wname, error = %e, "failed to kill stale window");
+            if let Err(e) = tmux(&["kill-window", "-t", wid]) {
+                debug!(window = %wname, wid = %wid, error = %e, "failed to kill stale window");
             } else {
-                info!(window = %wname, idle_mins = age_mins, "killed stale tmux window");
+                info!(window = %wname, wid = %wid, idle_mins = age_mins, "killed stale tmux window");
                 killed += 1;
             }
         }
