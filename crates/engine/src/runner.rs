@@ -194,6 +194,9 @@ impl Runner {
 
     pub fn send_prompt(&self, text: &str) -> Result<(), EngineError> {
         tmux(&["set-buffer", text, ";", "paste-buffer", "-t", &self.pane_id, "-d"])?;
+        // Brief pause to let CC's UI ingest the pasted text before Enter.
+        // Without this, long prompts can cause Enter to be swallowed.
+        std::thread::sleep(std::time::Duration::from_millis(150));
         tmux(&["send-keys", "-t", &self.pane_id, "Enter"])?;
         debug!(pane = %self.pane_id, "prompt sent");
         Ok(())
