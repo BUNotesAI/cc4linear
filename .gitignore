@@ -1,3 +1,10 @@
 /target
 .clojure-mcp-light-hooks.log
 docs/plans/
+
+# Local Claude Code config (not for public repo)
+.claude/
+CLAUDE.md
+
+# macOS
+.DS_Store
